@@ -109,4 +109,4 @@ namespace easy3d {
 
 }
 
-#endif	// _EASY3D_VIEWER_H_
+#endif  // EASY3D_IMGUI_VIEWER_H

@@ -29,119 +29,130 @@
 *	along with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
-
-#include <stdexcept>
-#include <utility>
-#include <ostream>
-#include <istream>
+#include <cstddef>
 #include <vector>
+
 #include <3rd_party/kd_tree/Vector3D.h>
-#include <stdio.h>
 #include "optimizer_lm.h"
 
-
+/**
+ * A finite cylinder defined by two points on its axis and a radius.
+ *
+ * `LeastSquaresFit()` refines the seven cylinder parameters (two axis points
+ * and the radius) so that the cylinder best fits a set of weighted points.
+ * Each input point is expected to be a 4-element vector:
+ *
+ *     [x, y, z, weight]
+ */
 class Cylinder
 {
 public:
-	inline Cylinder();
-	inline ~Cylinder();
+    Cylinder() = default;
+    ~Cylinder() = default;
 
-	//Initialize the cylinder
-	inline Cylinder(const Vector3D &axisPos1, const Vector3D &axisPos2, float radius);
+    // Initialize the cylinder from two axis points and a radius.
+    Cylinder(const Vector3D& axisPos1, const Vector3D& axisPos2, float radius);
 
-	//Conduct leas squares
-	template< class IteratorT >
-	bool LeastSquaresFit(IteratorT begin, IteratorT end);
+    // Fit the cylinder to the points in [begin, end) with least squares.
+    template <class IteratorT>
+    bool LeastSquaresFit(IteratorT begin, IteratorT end);
 
-	//Get fitted attributes
-	inline Vector3D GetAxisPosition1() { return m_axisPos1; }
-	inline Vector3D GetAxisPosition2() { return m_axisPos2; }
-	inline double GetRadius() { return m_radius; }
-	inline void SetAxisPosition1(Vector3D pos) { m_axisPos1 = pos; }
-	inline void SetAxisPosition2(Vector3D pos) { m_axisPos2 = pos; }
-	inline void SetRadius(double r) { m_radius = r; }
+    // Accessors for the fitted parameters.
+    Vector3D GetAxisPosition1() { return m_axisPos1; }
+    Vector3D GetAxisPosition2() { return m_axisPos2; }
+    double   GetRadius() { return m_radius; }
+    void     SetAxisPosition1(Vector3D pos) { m_axisPos1 = pos; }
+    void     SetAxisPosition2(Vector3D pos) { m_axisPos2 = pos; }
+    void     SetRadius(double r) { m_radius = r; }
 
 private:
-	Vector3D m_axisPos1;
-	Vector3D m_axisPos2;
-	double m_radius;
+    Vector3D m_axisPos1;    // first point on the cylinder axis
+    Vector3D m_axisPos2;    // second point on the cylinder axis
+    double   m_radius;      // cylinder radius
 };
 
-Cylinder::Cylinder()
+inline Cylinder::Cylinder(const Vector3D& axisPos1, const Vector3D& axisPos2, float radius)
+    : m_axisPos1(axisPos1)
+    , m_axisPos2(axisPos2)
+    , m_radius(radius)
 {
-
-};
-
-Cylinder::~Cylinder()
-{
-
-};
-
-Cylinder::Cylinder(const Vector3D &axisPos1, const Vector3D &axisPos2, float radius)
-{
-	m_axisPos1 = axisPos1;
-	m_axisPos2 = axisPos2;
-	m_radius = radius;
-};
-
-
-inline void evaluate_cylinder(double* data, int m, int n, double* var, double* fvec, int iflag)
-{
-	//Compute the objective function
-	Vector3D p1(var[0], var[1], var[2]);
-	Vector3D p2(var[3], var[4], var[5]);
-	double r = var[6];
-	for (int i = 0; i < m; ++i)
-	{
-		Vector3D p(data[i], data[i + m], data[i + m * 2]);
-		Vector3D ptemp = Vector3D::crossProduct(p - p1, p - p2);
-		double d = ptemp.normalize() / ((p2 - p1).normalize());
-		fvec[i] = (d - r)*data[i + m * 3];
-	}
 }
 
+/**
+ * Objective function used by the Levenberg-Marquardt optimizer.
+ *
+ * `data` is a column-major m x 4 matrix: x[i], y[i], z[i], weight[i].
+ * The residual of point i is the (signed) distance to the cylinder surface
+ * multiplied by the point weight.
+ */
+inline void evaluate_cylinder(double* data, int m, int n, double* var, double* fvec, int iflag)
+{
+    (void)n;      // `n` (number of parameters) is unused here
+    (void)iflag;  // `iflag` (residual/Jacobian request) is unused here
 
+    // Unpack the cylinder parameters: two axis points plus the radius.
+    const Vector3D p1(var[0], var[1], var[2]);
+    const Vector3D p2(var[3], var[4], var[5]);
+    const double   r = var[6];
 
-template< class IteratorT >
+    // Length of the axis. `normalize()` mutates its receiver and returns the
+    // original length as a float.
+    const float axis_length = (p2 - p1).normalize();
+
+    for (int i = 0; i < m; ++i) {
+        const Vector3D p(data[i], data[i + m], data[i + m * 2]);
+
+        // Distance from the point to the infinite axis line.
+        Vector3D cross = Vector3D::crossProduct(p - p1, p - p2);
+        const double d = cross.normalize() / axis_length;
+
+        fvec[i] = (d - r) * data[i + m * 3];
+    }
+}
+
+template <class IteratorT>
 bool Cylinder::LeastSquaresFit(IteratorT begin, IteratorT end)
 {
-	int m = end - begin;
-	int n = 7;
-	// assign value to 7 parameters
-	double param[7];
-	for (size_t i = 0; i < 3; ++i)
-		param[i] = m_axisPos1[i];
-	for (size_t i = 0; i < 3; ++i)
-		param[i + 3] = m_axisPos2[i];
-	param[6] = m_radius;
+    const int m = static_cast<int>(end - begin); // number of points
+    const int n = 7;                             // number of unknowns
 
-	//assign value to data
-	double *data = nullptr;
-	int size = 4 * m;
-	data = new double[size];
-	int index = 0;
-	std::vector<double> ptemp;
-	for (IteratorT pIter = begin; pIter != end; pIter++)
-	{
-		ptemp = *pIter;
-		data[index] = ptemp[0];
-		data[index + m] = ptemp[1];
-		data[index + 2*m] = ptemp[2];
-		data[index + 3*m] = ptemp[3];
-		index++;
-	}
-	//Create the optimizer
-	Optimizer_LM lmo;
-	bool result = lmo.optimize(m, n, param, (Optimizer_LM::lm_evaluate_func*)evaluate_cylinder, data);
-	if(!result)
-		return false;
-	for(size_t i = 0; i < 3; ++i)
-		m_axisPos1[i] = param[i];
-	for(size_t i = 0; i < 3; ++i)
-		m_axisPos2[i] = param[i + 3];
-	m_radius = param[6];
-	delete[](data);
-	return true;
+    // Initial guess: the current cylinder parameters.
+    double param[7];
+    for (std::size_t i = 0; i < 3; ++i)
+        param[i] = m_axisPos1[i];
+    for (std::size_t i = 0; i < 3; ++i)
+        param[i + 3] = m_axisPos2[i];
+    param[6] = m_radius;
+
+    // Copy the input points into the column-major layout expected by the
+    // optimizer: x[0..m), y[0..m), z[0..m), weight[0..m).
+    std::vector<double> data(static_cast<std::size_t>(4 * m));
+    int index = 0;
+    for (IteratorT pIter = begin; pIter != end; ++pIter) {
+        const std::vector<double>& p = *pIter;
+        data[index]         = p[0];
+        data[index + m]     = p[1];
+        data[index + 2 * m] = p[2];
+        data[index + 3 * m] = p[3];
+        ++index;
+    }
+
+    // Run the Levenberg-Marquardt optimization.
+    Optimizer_LM lmo;
+    const bool result = lmo.optimize(m, n, param,
+                                     reinterpret_cast<Optimizer_LM::lm_evaluate_func*>(evaluate_cylinder),
+                                     data.data());
+    if (!result)
+        return false;
+
+    // Store the optimized parameters.
+    for (std::size_t i = 0; i < 3; ++i)
+        m_axisPos1[i] = param[i];
+    for (std::size_t i = 0; i < 3; ++i)
+        m_axisPos2[i] = param[i + 3];
+    m_radius = param[6];
+
+    return true;
 }
 
 #endif

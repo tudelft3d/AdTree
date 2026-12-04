@@ -29,81 +29,108 @@
 *	along with this program. If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include <cstddef>
+#include <vector>
 
 #include <boost/graph/adjacency_list.hpp>
 #include <boost/graph/dijkstra_shortest_paths.hpp>
+
 #include <3rd_party/kd_tree/Vector3D.h>
 #include <3rd_party/kd_tree/KdTree.h>
 #include <easy3d/core/types.h>
 
 namespace easy3d {
-	class PointCloud;
+    class PointCloud;
     class SurfaceMesh;
 }
 
-//define the vertex and edge properties
+//----------------------------------------------------------------------------
+// Graph types used by the reconstruction pipeline.
+//
+// The skeleton is represented as an undirected boost graph. Vertex and edge
+// attributes are stored directly on the graph elements (see the property
+// structs below), which avoids maintaining parallel data structures.
+//----------------------------------------------------------------------------
+
+// Attributes attached to every vertex of the skeleton graphs.
 struct SGraphVertexProp
 {
-	easy3d::vec3  cVert;
-	std::size_t nParent;
-	double lengthOfSubtree;
+    easy3d::vec3      cVert;            // 3D position of the vertex
+    std::size_t       nParent;          // index of the parent vertex (root points to itself)
+    double            lengthOfSubtree;  // accumulated/representative length below this vertex
 
-    double radius; // used only by the smoothed skeleton
-    bool   visited;
+    double            radius;           // radius of the smoothed skeleton vertex
+    bool              visited;          // traversal flag used while extracting branches
 };
 
+// Attributes attached to every edge of the skeleton graphs.
 struct SGraphEdgeProp
 {
-	double nWeight;
-	double nRadius;
-	std::vector<int> vecPoints;
+    double              nWeight;    // edge weight (branch thickness/length measure)
+    double              nRadius;    // fitted branch radius
+    std::vector<int>    vecPoints;  // indices of the cloud points assigned to this edge
 };
 
-
-//define the tree graph
-typedef boost::adjacency_list<boost::setS, boost::vecS, boost::undirectedS, SGraphVertexProp, SGraphEdgeProp > Graph;
+// Undirected graph with the vertex and edge properties defined above.
+// NOTE: this `Graph` type is local to AdTree and is unrelated to
+//       easy3d::Graph, which is only used for exporting the skeleton.
+typedef boost::adjacency_list<boost::setS, boost::vecS, boost::undirectedS,
+                              SGraphVertexProp, SGraphEdgeProp> Graph;
 typedef boost::graph_traits<Graph>::vertex_descriptor SGraphVertexDescriptor;
-typedef boost::graph_traits<Graph>::edge_descriptor SGraphEdgeDescriptor;
-typedef boost::graph_traits<Graph>::vertex_iterator SGraphVertexIterator;
-typedef boost::graph_traits<Graph>::edge_iterator SGraphEdgeIterator;
+typedef boost::graph_traits<Graph>::edge_descriptor   SGraphEdgeDescriptor;
+typedef boost::graph_traits<Graph>::vertex_iterator   SGraphVertexIterator;
+typedef boost::graph_traits<Graph>::edge_iterator     SGraphEdgeIterator;
 typedef boost::graph_traits<Graph>::adjacency_iterator SGraphAdjacencyIterator;
-typedef boost::graph_traits<Graph>::out_edge_iterator  SGraphOutEdgeIterator;
+typedef boost::graph_traits<Graph>::out_edge_iterator SGraphOutEdgeIterator;
 
-
-//define the tree leaves
+// A randomly generated leaf (a small quad in the final surface model).
 struct Leaf
 {
-	easy3d::vec3 cPos; 
-	easy3d::vec3 cNormal;
-	easy3d::vec3 cDir;
-	double nRad;
-	double nLength;
-	SGraphVertexDescriptor pSource;
+    easy3d::vec3 cPos;      // leaf center
+    easy3d::vec3 cNormal;   // leaf orientation (normal of the quad)
+    easy3d::vec3 cDir;      // direction in which the leaf points
+    double       nRad;      // half width of the leaf
+    double       nLength;   // length of the leaf
+    SGraphVertexDescriptor pSource; // skeleton vertex the leaf grows from
 };
 
-
-//define the graph path to smooth branches
+// A path through the skeleton graph, used by the branch smoothing step.
 typedef std::vector<SGraphVertexDescriptor> Path;
 
-
-//define the tree skeleton
+/**
+ * Reconstructs a tree skeleton and a branch surface from a single-tree point
+ * cloud. The pipeline follows the AdTree paper:
+ *
+ *   1. build a Delaunay (tetrahedral) graph over the points     (build_delaunay)
+ *   2. extract the minimum spanning tree                        (extract_mst)
+ *   3. simplify the tree graph                                  (simplify_skeleton)
+ *   4. estimate branch radii and fit the trunk                  (compute_branch_radius)
+ *   5. smooth the skeleton                                      (smooth_skeleton)
+ *   6. generate generalized cylinders for the branches          (extract_branch_surfaces)
+ *
+ * Leaves can optionally be generated afterwards (reconstruct_leaves).
+ */
 class Skeleton
 {
 public:
-	Skeleton();
-	~Skeleton();
+    Skeleton();
+    ~Skeleton();
 
+    // Reconstruct the branch surface (`result`) from `cloud`.
     bool reconstruct_branches(const easy3d::PointCloud* cloud, easy3d::SurfaceMesh* result);
+    // Add randomly generated leaves to `result` (requires reconstruct_branches).
     bool reconstruct_leaves(easy3d::SurfaceMesh* result);
 
     /*-------------------------------------------------------------*/
-    /*------------ retrieve the intermediate results --------------*/
+    /*------------ Retrieve the intermediate results --------------*/
     /*-------------------------------------------------------------*/
     const Graph& get_delaunay() const { return delaunay_; }
-    const Graph& get_mst() const { return MST_; }
+    const Graph& get_mst() const { return mst_; }
     const Graph& get_simplified_skeleton() const { return simplified_skeleton_; }
     const Graph& get_smoothed_skeleton() const { return smoothed_skeleton_; }
 
+    // A single branch of the smoothed skeleton, stored as a polyline with one
+    // radius per point.
     struct Branch {
         std::vector<easy3d::vec3> points;
         std::vector<double>       radii;
@@ -111,144 +138,135 @@ public:
     std::vector<Branch> get_branches_parameters() const;
 
 private:
-
-	/*-------------------------------------------------------------*/
-	/*---------------------pipeline method-------------------------*/
-	/*-------------------------------------------------------------*/
-	//build the initial delaunay graph from input point cloud
+    /*-------------------------------------------------------------*/
+    /*--------------------- Pipeline methods ----------------------*/
+    /*-------------------------------------------------------------*/
+    // Build the initial Delaunay graph from the input point cloud.
     bool build_delaunay(const easy3d::PointCloud* cloud);
 
-	//extract the minimum spanning tree from delaunay graph
+    // Extract the minimum spanning tree from the Delaunay graph.
     bool extract_mst();
 
-    //simplify the MST
+    // Simplify the MST by removing unimportant and collapsed edges.
     bool simplify_skeleton();
 
-    //determine branch radius
+    // Estimate the branch radii and fit the trunk.
     bool compute_branch_radius();
 
+    // Replace the polyline skeleton by smooth (Hermite) curves.
     bool smooth_skeleton();
 
-    //extract branch surfaces
+    // Extract the branch surfaces as generalized cylinders.
     bool extract_branch_surfaces(easy3d::SurfaceMesh* result);
 
-	//add random leaves 
+    // Add random leaves at all skeleton end vertices.
     bool add_leaves();
 
-	/*-------------------------------------------------------------*/
-	/*------method for skeleton refining and simplification--------*/
-	/*-------------------------------------------------------------*/
-	//eliminate unimportant small edges and keep the main skeleton
+    /*-------------------------------------------------------------*/
+    /*------ Methods for skeleton refining/simplification ---------*/
+    /*-------------------------------------------------------------*/
+    // Eliminate unimportant small edges and keep the main skeleton.
     void keep_main_skeleton(Graph* i_Graph, double subtree_Threshold);
 
-	//remove similar or collapsed edges in an iteratively fashion
+    // Remove similar or collapsed edges in an iterative fashion.
     void merge_collapsed_edges();
 
-	//check if the child vertices of the current vertex can be merged
+    // Check whether two children of `i_dVertex` overlap and can be merged.
     bool check_overlap_child_vertex(Graph* i_Graph, SGraphVertexDescriptor i_dVertex);
 
-	//check if the child vertices of the current vertex can be merged
+    // Check whether `i_dVertex` lies almost on the line through its parent and
+    // its only child, in which case the vertex is removed.
     bool check_single_child_vertex(Graph* i_Graph, SGraphVertexDescriptor i_dVertex);
 
-	//merge from source vertex to target vertex
-    bool merge_vertices(Graph* i_Graph, SGraphVertexDescriptor i_dSource, SGraphVertexDescriptor i_dTarget, double i_wSource, double i_wTarget);
+    // Merge the source vertex into the target vertex.
+    bool merge_vertices(Graph* i_Graph, SGraphVertexDescriptor i_dSource,
+                        SGraphVertexDescriptor i_dTarget, double i_wSource,
+                        double i_wTarget);
 
-
-
-	/*-------------------------------------------------------------*/
-	/*-----------method for graph attributes computation-----------*/
-	/*-------------------------------------------------------------*/
-	//compute the weights of edges in Delaunay graph
+    /*-------------------------------------------------------------*/
+    /*---------- Methods for graph attribute computation ----------*/
+    /*-------------------------------------------------------------*/
+    // Compute the weights of the edges in the Delaunay graph.
     void compute_delaunay_weight();
 
-	//find and assign the root vertex in the input graph
+    // Find and assign the root vertex in the input graph.
     void compute_root_vertex(Graph* i_Graph);
 
-	//compute the length of subtree for each vertex using a recursive method
+    // Compute the length of the subtree of each vertex (recursive).
     void compute_length_of_subtree(Graph* i_Graph, SGraphVertexDescriptor i_dVertex);
 
-	//compute weights of edges according to the subtreelength of the end vertices
+    // Compute edge weights from the subtree lengths of the end vertices.
     void compute_graph_edges_weight(Graph* i_Graph);
 
-	//compute the radius of rest edges according to the edges weight
+    // Compute the radius of the remaining edges from the edge weights.
     void compute_all_edges_radius(double trunkRadius);
 
-	//compute the merge value between the source vertex and the target vertex
-    double compute_merge_value(Graph* i_Graph, SGraphVertexDescriptor i_dSource, SGraphVertexDescriptor i_dTarget);
+    // Compute the merge value between a source and a target vertex.
+    double compute_merge_value(Graph* i_Graph, SGraphVertexDescriptor i_dSource,
+                               SGraphVertexDescriptor i_dTarget);
 
-
-
-	/*-------------------------------------------------------------*/
-	/*--------------method for point cloud processing -------------*/
-	/*-------------------------------------------------------------*/
-	//identify and centralize main branch points according to the density
+    /*-------------------------------------------------------------*/
+    /*-------------- Methods for point cloud processing -----------*/
+    /*-------------------------------------------------------------*/
+    // Identify and centralize main-branch points according to the density.
     std::vector<Vector3D> centralize_main_points(easy3d::PointCloud* cloud);
 
-	//compute to get the initial guess for trunk radius from the raw points
+    // Estimate the initial trunk radius from the raw points.
     void obtain_initial_radius(easy3d::PointCloud* cloud);
 
-
-
-	/*-------------------------------------------------------------*/
-	/*------------------method for branch fitting -----------------*/
-	/*-------------------------------------------------------------*/
-	//assign points to branch edges
+    /*-------------------------------------------------------------*/
+    /*------------------ Methods for branch fitting ---------------*/
+    /*-------------------------------------------------------------*/
+    // Assign the cloud points to the branch edges.
     void assign_points_to_edges();
 
-	//fit accurate cylinder to the trunk
+    // Fit an accurate cylinder to the trunk.
     void fit_trunk();
 
-
-
-	/*-------------------------------------------------------------*/
-	/*------------------method for adding leaves ------------------*/
-	/*-------------------------------------------------------------*/
-	//find leaf vertex in the skeleton graph	
+    /*-------------------------------------------------------------*/
+    /*------------------ Methods for adding leaves ----------------*/
+    /*-------------------------------------------------------------*/
+    // Find the end vertices of the skeleton graph.
     std::vector<SGraphVertexDescriptor> find_end_vertices();
 
-	//generate random leaves for each leaf vertex
+    // Generate random leaves for one leaf vertex.
     void generate_leaves(SGraphVertexDescriptor i_LeafVertex, double leafsize_Factor);
 
-
-
-	/*-------------------------------------------------------------*/
-	/*------------method for getting branch path ------------------*/
-	/*-------------------------------------------------------------*/
-	//find path for smoothing the graph
-	void get_graph_for_smooth(std::vector<Path> &pathList);
-
+    /*-------------------------------------------------------------*/
+    /*------------ Methods for getting branch paths ---------------*/
+    /*-------------------------------------------------------------*/
+    // Split the skeleton into paths that can be smoothed independently.
+    void get_graph_for_smooth(std::vector<Path>& pathList);
 
     /*-------------------------------------------------------------*/
-    /*------------ method for surface extraction ------------------*/
+    /*------------ Methods for surface extraction -----------------*/
     /*-------------------------------------------------------------*/
-    // mesh a generalized cylinder to a surface mesh
-    void add_generalized_cylinder_to_model(
-            easy3d::SurfaceMesh* mesh,
-            const Branch& points,
-            int slices);
+    // Mesh a generalized cylinder into a surface mesh.
+    void add_generalized_cylinder_to_model(easy3d::SurfaceMesh* mesh,
+                                           const Branch& branch, int slices);
 
 private:
-	/*store points and kd index*/
-	Vector3D* Points_;
-	KdTree* KDtree_;
+    /* Raw point cloud data and its kd-tree. */
+    Vector3D* cloud_points_;
+    KdTree*   kd_tree_;
 
-	/*store initial and fine skeleton*/
-    Graph   delaunay_;
-    Graph   MST_;
-    Graph   simplified_skeleton_;
-    Graph   smoothed_skeleton_;
+    /* Initial and refined skeletons. */
+    Graph delaunay_;
+    Graph mst_;
+    Graph simplified_skeleton_;
+    Graph smoothed_skeleton_;
 
-	/*store leaves*/
-	std::vector<Leaf> VecLeaves_;
+    /* Generated leaves. */
+    std::vector<Leaf> generated_leaves_;
 
-	/*store important vertex and geometrical attributes*/
-	SGraphVertexDescriptor RootV_;
-	Vector3D RootPos_;
-	double TrunkRadius_;
-	double TreeHeight_;
-	double BoundingDistance_;
+    /* Important vertices and geometric attributes. */
+    SGraphVertexDescriptor root_vertex_;
+    Vector3D               root_position_;
+    double                 trunk_radius_;
+    double                 tree_height_;
+    double                 bounding_distance_;
 
-    bool   quiet_;
+    bool quiet_;
 };
 
 #endif

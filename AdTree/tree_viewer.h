@@ -44,7 +44,7 @@ namespace easy3d {
 }
 
 
-// The original easy3d viewer enbales multiple models. In TreeViewer, we allow only three:
+// The original easy3d viewer enables multiple models. In TreeViewer, we allow only three:
 //    - model #1: the point cloud
 //    - model #2: the 3D model of tree branches
 //    - model #3: the 3D model of leaves
@@ -52,7 +52,7 @@ namespace easy3d {
 class TreeViewer : public easy3d::ViewerImGui
 {
 public:
-	TreeViewer();
+    TreeViewer();
     ~TreeViewer() override;
 
 protected:
@@ -61,7 +61,7 @@ protected:
 
     void cleanup() override;
 
-	//overload the key press event to conduct the modelling process
+    // Overload the key press event to conduct the modelling process.
     bool key_press_event(int key, int modifiers) override;
 
     bool open() override;
@@ -73,13 +73,13 @@ protected:
     bool reconstruct_skeleton() override;
     bool add_leaves() override;
 
-	//create the line drawable for skeleton graphs
-	enum SkeletonType {
-		ST_DELAUNAY,
-		ST_MST,
+    // Create the line drawable for skeleton graphs.
+    enum SkeletonType {
+        ST_DELAUNAY,
+        ST_MST,
         ST_SIMPLIFIED,
         ST_SMOOTHED
-	};
+    };
     bool create_skeleton_drawable(SkeletonType type);
 
     easy3d::PointCloud*  cloud() const;

@@ -273,7 +273,7 @@ namespace easy3d {
                 }
                 ImGui::ColorEdit3("Background Color", background_color_.data(), ImGuiColorEditFlags_NoInputs);
 
-                if (ImGui::Checkbox("Showdowing", &shadowing_enabled_))
+                if (ImGui::Checkbox("Shadowing", &shadowing_enabled_))
                     update();
 
                 ImGui::PopItemWidth();

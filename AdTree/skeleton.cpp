@@ -35,165 +35,178 @@
 #include <easy3d/core/principal_axes.h>
 #include <3rd_party/tetgen/tetgen.h>
 
-#include <iostream>
 #include <algorithm>
-
+#include <cassert>
+#include <cfloat>
+#include <cmath>
+#include <iostream>
+#include <map>
+#include <set>
 
 using namespace boost;
 using namespace easy3d;
 
-Skeleton::Skeleton() 
-    : Points_(nullptr)
-    , KDtree_(nullptr)
+Skeleton::Skeleton()
+    : cloud_points_(nullptr)
+    , kd_tree_(nullptr)
+    , root_vertex_()
+    , root_position_()
+    , trunk_radius_(0.0)
+    , tree_height_(0.0)
+    , bounding_distance_(0.0)
     , quiet_(true)
 {
-	TrunkRadius_ = 0;
-	TreeHeight_ = 0;
-	BoundingDistance_ = 0;
-	VecLeaves_.clear();
 }
-
 
 Skeleton::~Skeleton()
 {
-	if (KDtree_)
-		delete KDtree_;
-	if (Points_)
-		delete Points_;
-	if (VecLeaves_.size() > 0)
-		VecLeaves_.clear();
+    delete kd_tree_;
+    delete[] cloud_points_;
 }
 
 
 bool Skeleton::build_delaunay(const PointCloud* cloud)
 {
-	//initialize
+    // Start from an empty graph.
     delaunay_.clear();
 
-	//read vertices into the graph
+    // Add one graph vertex per input point. Note that `centralize_main_points()`
+    // returns the (possibly shifted) positions used by the skeleton, while the
+    // tetrahedralization below still uses the original point positions.
     if (!quiet_)
         std::cout << "read vertices into the delaunay..." << std::endl;
-	int nPoints = cloud->n_vertices();
-	PointCloud::VertexProperty<vec3> points = cloud->get_vertex_property<vec3>("v:point");
-    std::vector<Vector3D> newVertices = centralize_main_points(const_cast<PointCloud*>(cloud));
-	for (int i = 0; i < nPoints; i++)
-	{
-		SGraphVertexProp pV;
-		pV.cVert = vec3(newVertices[i].x, newVertices[i].y, newVertices[i].z);
-		pV.nParent = 0;
-		pV.lengthOfSubtree = 0.0;
-        add_vertex(pV, delaunay_);
-	}
+    const int num_points = cloud->n_vertices();
+    PointCloud::VertexProperty<vec3> points = cloud->get_vertex_property<vec3>("v:point");
+    std::vector<Vector3D> new_vertices = centralize_main_points(const_cast<PointCloud*>(cloud));
+    for (int i = 0; i < num_points; ++i) {
+        SGraphVertexProp vertex_prop;
+        vertex_prop.cVert = vec3(new_vertices[i].x, new_vertices[i].y, new_vertices[i].z);
+        vertex_prop.nParent = 0;
+        vertex_prop.lengthOfSubtree = 0.0;
+        add_vertex(vertex_prop, delaunay_);
+    }
 
-	// Generate graph edges
+    // Build the Delaunay tetrahedralization with tetgen.
     if (!quiet_)
         std::cout << "generate delaunay edges..." << std::endl;
-	tetgenio tet_in, tet_out;
-	tet_in.numberofpoints = nPoints;
-	tet_in.pointlist = new REAL[tet_in.numberofpoints * 3];
-	int count = 0;
-	for (auto v : cloud->vertices())
-	{
-		tet_in.pointlist[count * 3 + 0] = points[v].x;
-		tet_in.pointlist[count * 3 + 1] = points[v].y;
-		tet_in.pointlist[count * 3 + 2] = points[v].z;
-		++count;
-	}
-	const std::string str("Q");
-	tetrahedralize(const_cast<char*>(str.c_str()), &tet_in, &tet_out);
-	for (long nTet = 0; nTet < tet_out.numberoftetrahedra; nTet++) 
-	{
-		long tet_first = nTet * tet_out.numberofcorners;
-		for (long i = tet_first; i < tet_first + tet_out.numberofcorners; i++) 
-			for (long j = i + 1; j < tet_first + tet_out.numberofcorners; j++)
-                add_edge(vertex(tet_out.tetrahedronlist[i], delaunay_), vertex(tet_out.tetrahedronlist[j], delaunay_), delaunay_);
-	}
+    tetgenio tet_in, tet_out;
+    tet_in.numberofpoints = num_points;
+    tet_in.pointlist = new REAL[tet_in.numberofpoints * 3];
+    int count = 0;
+    for (auto v : cloud->vertices()) {
+        tet_in.pointlist[count * 3 + 0] = points[v].x;
+        tet_in.pointlist[count * 3 + 1] = points[v].y;
+        tet_in.pointlist[count * 3 + 2] = points[v].z;
+        ++count;
+    }
 
-	//compute the weight of each edge
+    // "Q" = quiet: suppress tetgen's output. The buffer must be writable
+    // because tetgen may modify the switches string.
+    char tet_switches[] = "Q";
+    tetrahedralize(tet_switches, &tet_in, &tet_out);
+
+    // Each tetrahedron contributes six edges (all vertex pairs). Adding an
+    // edge twice is harmless because the graph uses `boost::setS` for edges.
+    for (long tet_index = 0; tet_index < tet_out.numberoftetrahedra; ++tet_index) {
+        const long first = tet_index * tet_out.numberofcorners;
+        for (long i = first; i < first + tet_out.numberofcorners; ++i) {
+            for (long j = i + 1; j < first + tet_out.numberofcorners; ++j) {
+                add_edge(vertex(tet_out.tetrahedronlist[i], delaunay_),
+                         vertex(tet_out.tetrahedronlist[j], delaunay_), delaunay_);
+            }
+        }
+    }
+
+    // The Delaunay edge weight is simply its geometric length.
     if (!quiet_)
         std::cout << "compute Delaunay graph edges weights..." << std::endl;
     compute_delaunay_weight();
 
     if (!quiet_)
         std::cout << "finish the delaunay graph building!" << std::endl;
-	return true;
+    return true;
 }
 
 
 bool Skeleton::extract_mst()
 {
-	//initialize
-    MST_.clear();
+    // Start from an empty graph.
+    mst_.clear();
 
-	//read vertices into the MST graph
+    // Create the MST vertices. The graph is `vecS`, so vertex i in `mst_`
+    // corresponds to vertex i in `delaunay_`.
     if (!quiet_)
         std::cout << "extracting MST..." << std::endl;
     std::pair<SGraphVertexIterator, SGraphVertexIterator> vp = vertices(delaunay_);
-	for (SGraphVertexIterator cIter = vp.first; cIter != vp.second; ++cIter)
-	{
-		SGraphVertexProp pV;
-        pV.cVert = (delaunay_)[*cIter].cVert;
-		pV.nParent = 0;
-		pV.lengthOfSubtree = 0.0;
-        add_vertex(pV, MST_);
-	}
+    for (SGraphVertexIterator iter = vp.first; iter != vp.second; ++iter) {
+        SGraphVertexProp vertex_prop;
+        vertex_prop.cVert = delaunay_[*iter].cVert;
+        vertex_prop.nParent = 0;
+        vertex_prop.lengthOfSubtree = 0.0;
+        add_vertex(vertex_prop, mst_);
+    }
 
-	//extract the root vertex
+    // The root is the lowest vertex of the tree.
     if (!quiet_)
         std::cout << "get the root vertex..." << std::endl;
-    compute_root_vertex(&MST_);
+    compute_root_vertex(&mst_);
 
-	//Find the spanning tree edges with minimum sum distance
+    // Run Dijkstra from the root on the Delaunay graph. The resulting
+    // predecessor map defines the minimum spanning tree.
     if (!quiet_)
         std::cout << "compute the shortest spanning tree..." << std::endl;
     std::vector<double> distances(num_vertices(delaunay_));
-    std::vector<SGraphVertexDescriptor> vecParent(num_vertices(delaunay_));
-    dijkstra_shortest_paths(delaunay_, RootV_, weight_map(get(&SGraphEdgeProp::nWeight, delaunay_))
-		.distance_map(&distances[0])
-		.predecessor_map(&(vecParent[0])));
+    std::vector<SGraphVertexDescriptor> predecessors(num_vertices(delaunay_));
+    dijkstra_shortest_paths(delaunay_, root_vertex_,
+                            weight_map(get(&SGraphEdgeProp::nWeight, delaunay_))
+                                .distance_map(&distances[0])
+                                .predecessor_map(&predecessors[0]));
 
-	//Read the edges into the MST graph
-	for (unsigned int nP = 0; nP < vecParent.size(); ++nP)
-	{
-        if (vertex(nP, MST_) != vecParent.at(nP))
-		{
-			SGraphEdgeProp pEdge;
-			pEdge.nWeight = 0.0;
-			pEdge.nRadius = 0.0;
-			pEdge.vecPoints.clear();
-            add_edge(vertex(nP, MST_), vertex(vecParent.at(nP), MST_), pEdge, MST_);
-		}
-        MST_[vertex(nP, MST_)].nParent = vecParent.at(nP);
-	}
+    // Copy the shortest-path tree into `mst_`. The root is its own parent.
+    for (unsigned int i = 0; i < predecessors.size(); ++i) {
+        if (vertex(i, mst_) != predecessors.at(i)) {
+            SGraphEdgeProp edge_prop;
+            edge_prop.nWeight = 0.0;
+            edge_prop.nRadius = 0.0;
+            edge_prop.vecPoints.clear();
+            add_edge(vertex(i, mst_), vertex(predecessors.at(i), mst_), edge_prop, mst_);
+        }
+        mst_[vertex(i, mst_)].nParent = predecessors.at(i);
+    }
 
-	//compute the length of subtree and the edges weights
+    // Accumulate the subtree lengths; the edge weights are later derived
+    // from these lengths.
     if (!quiet_)
         std::cout << "compute the subtree length for each vertex..." << std::endl;
-    compute_length_of_subtree(&MST_, RootV_);
+    compute_length_of_subtree(&mst_, root_vertex_);
     if (!quiet_)
         std::cout << "finish the minimum spanning tree extraction!" << std::endl;
 
-	return true;
+    return true;
 }
 
 
 bool Skeleton::simplify_skeleton()
 {
+    // Step 1: drop short branches whose subtree is negligible.
     if (!quiet_)
         std::cout << "step 1: eliminate unimportant small edges" << std::endl;
-    keep_main_skeleton(&MST_, 0.019);
+    // A child is kept only if at least 1.9% of the parent's subtree length
+    // lies below it. The value is part of the published method's tuning.
+    keep_main_skeleton(&mst_, 0.019);
 
+    // Step 2: remove redundant vertices created by the simplification.
     if (!quiet_)
         std::cout << "step 2: iteratively merge collapsed edges" << std::endl;
     merge_collapsed_edges();
 
     if (!quiet_)
         std::cout << "finish the skeleton graph refining!" << std::endl;
-	return true;
+    return true;
 }
 
 
-// internally a hermite curve with varying radius
+// Approximate each skeleton path by a Hermite curve with varying radius.
 bool Skeleton::smooth_skeleton()
 {
     if (num_edges(simplified_skeleton_) < 2) {
@@ -205,110 +218,126 @@ bool Skeleton::smooth_skeleton()
     if (!quiet_)
         std::cout << "smoothing skeleton..." << std::endl;
 
-    // get paths
-    std::vector<Path> pathList;
-    get_graph_for_smooth(pathList);
+    // Split the skeleton into paths from the root (or a branch point) to a
+    // leaf. Each path is smoothed independently.
+    std::vector<Path> path_list;
+    get_graph_for_smooth(path_list);
 
-    // for each path get its coordinates and generate a smooth curve
-    for (std::size_t n_path = 0; n_path < pathList.size(); ++n_path)
-    {
-        Path currentPath = pathList[n_path];
-        std::vector<vec3> interpolatedPoints;
-        std::vector<double> interpolatedRadii;
-        static int numOfSlices = 20;
-        std::vector<int> numOfSlicesCurrent;
-        // retrieve the current path and its vertices
-        for (std::size_t n_node = 0; n_node < currentPath.size() - 1; ++n_node)
-        {
-            SGraphVertexDescriptor sourceV = currentPath[n_node];
-            SGraphVertexDescriptor targetV = currentPath[n_node + 1];
-            vec3 pSource = simplified_skeleton_[sourceV].cVert;
-            vec3 pTarget = simplified_skeleton_[targetV].cVert;
-            float branchlength = easy3d::distance(pSource, pTarget);
-            numOfSlicesCurrent.push_back(std::max(static_cast<int>(branchlength * numOfSlices), 2));
+    // Number of curve samples per unit length.
+    const int slices_per_unit = 20;
 
-            // compute the tangents
-            vec3 tangentOfSorce;
-            vec3 tangentOfTarget;
-            // if the source vertex is the root
-            if (sourceV == simplified_skeleton_[sourceV].nParent)
-                tangentOfSorce = (pTarget - pSource).normalize();
-            else
-            {
-                SGraphVertexDescriptor parentOfSource = simplified_skeleton_[sourceV].nParent;
-                tangentOfSorce = (pTarget - simplified_skeleton_[parentOfSource].cVert).normalize();
+    for (std::size_t path_index = 0; path_index < path_list.size(); ++path_index) {
+        const Path& current_path = path_list[path_index];
+        std::vector<vec3>   interpolated_points;
+        std::vector<double> interpolated_radii;
+
+        // Number of samples for each segment of the current path.
+        std::vector<int> segment_slices;
+
+        for (std::size_t node = 0; node + 1 < current_path.size(); ++node) {
+            const SGraphVertexDescriptor source_v = current_path[node];
+            const SGraphVertexDescriptor target_v = current_path[node + 1];
+            const vec3 source_pos = simplified_skeleton_[source_v].cVert;
+            const vec3 target_pos = simplified_skeleton_[target_v].cVert;
+            const float branch_length = easy3d::distance(source_pos, target_pos);
+            segment_slices.push_back(std::max(static_cast<int>(branch_length * slices_per_unit), 2));
+
+            // Compute the tangents at both ends of the segment. At the root
+            // (and at leaves) the tangent is simply the segment direction.
+            vec3 source_tangent;
+            vec3 target_tangent;
+
+            if (source_v == simplified_skeleton_[source_v].nParent) {
+                // The source is the root vertex.
+                source_tangent = (target_pos - source_pos).normalize();
             }
-            // if the target vertex is leaf
-            if ((out_degree(targetV, simplified_skeleton_) == 1) && (targetV != simplified_skeleton_[targetV].nParent))
-                tangentOfTarget = (pTarget - pSource).normalize();
-            else
-            {
-                SGraphVertexDescriptor childOfTarget = currentPath[n_node + 2];
-                tangentOfTarget = (simplified_skeleton_[childOfTarget].cVert - pSource).normalize();
+            else {
+                const SGraphVertexDescriptor source_parent = simplified_skeleton_[source_v].nParent;
+                source_tangent = (target_pos - simplified_skeleton_[source_parent].cVert).normalize();
             }
 
-            tangentOfSorce *= branchlength;
-            tangentOfTarget *= branchlength;
-
-            //fit hermite curve
-            vec3 A = tangentOfTarget + tangentOfSorce + 2 * (pSource - pTarget);
-            vec3 B = 3 * (pTarget - pSource) - 2 * tangentOfSorce - tangentOfTarget;
-            vec3 C = tangentOfSorce;
-            vec3 D = pSource;
-            SGraphEdgeDescriptor currentE = edge(sourceV, targetV, simplified_skeleton_).first;
-            double sourceRadius = simplified_skeleton_[currentE].nRadius;
-            double targetRadius = sourceRadius;
-            SGraphVertexDescriptor ParentVert = simplified_skeleton_[sourceV].nParent;
-            if (ParentVert != sourceV)
-            {
-                SGraphEdgeDescriptor ParentEdge = edge(ParentVert, sourceV, simplified_skeleton_).first;
-                sourceRadius = simplified_skeleton_[ParentEdge].nRadius;
+            if ((out_degree(target_v, simplified_skeleton_) == 1) &&
+                (target_v != simplified_skeleton_[target_v].nParent)) {
+                // The target is a leaf vertex.
+                target_tangent = (target_pos - source_pos).normalize();
             }
-            double deltaOfRadius = (sourceRadius - targetRadius) / numOfSlicesCurrent[numOfSlicesCurrent.size() - 1];
-            //generate interpolated points
-            for (std::size_t n = 0; n < numOfSlicesCurrent[numOfSlicesCurrent.size() - 1]; ++n)
-            {
-                double t = static_cast<double>(static_cast<double>(n) / numOfSlicesCurrent[numOfSlicesCurrent.size() - 1]);
-                vec3 point = A * t*t*t + B * t*t + C * t + D;
+            else {
+                const SGraphVertexDescriptor target_child = current_path[node + 2];
+                target_tangent = (simplified_skeleton_[target_child].cVert - source_pos).normalize();
+            }
+
+            source_tangent *= branch_length;
+            target_tangent *= branch_length;
+
+            // Hermite curve: P(t) = A*t^3 + B*t^2 + C*t + D.
+            const vec3 A = target_tangent + source_tangent + 2 * (source_pos - target_pos);
+            const vec3 B = 3 * (target_pos - source_pos) - 2 * source_tangent - target_tangent;
+            const vec3 C = source_tangent;
+            const vec3 D = source_pos;
+
+            // Radius at the start of the segment. The radius at the target is
+            // set to the same value (the radius changes only between segments).
+            const SGraphEdgeDescriptor current_edge = edge(source_v, target_v, simplified_skeleton_).first;
+            double source_radius = simplified_skeleton_[current_edge].nRadius;
+            const double target_radius = source_radius;
+            const SGraphVertexDescriptor source_parent = simplified_skeleton_[source_v].nParent;
+            if (source_parent != source_v) {
+                const SGraphEdgeDescriptor parent_edge = edge(source_parent, source_v, simplified_skeleton_).first;
+                source_radius = simplified_skeleton_[parent_edge].nRadius;
+            }
+
+            const int num_slices = segment_slices.back();
+            const double radius_step = (source_radius - target_radius) / num_slices;
+
+            // Sample the curve. Consecutive duplicate points are skipped,
+            // which can happen for very short (tiny) cylinders.
+            for (int n = 0; n < num_slices; ++n) {
+                const double t = static_cast<double>(n) / num_slices;
+                const vec3 point = A * t * t * t + B * t * t + C * t + D;
 
                 if (n == 0) {
-                    interpolatedPoints.push_back(point);
-                    interpolatedRadii.push_back(sourceRadius - n * deltaOfRadius);
+                    interpolated_points.push_back(point);
+                    interpolated_radii.push_back(source_radius - n * radius_step);
                 }
                 else {
-                    const vec3& prev = interpolatedPoints.back();
-                    if (distance2(prev, point) > epsilon<float>() * 10) { // in case of duplicated points (tiny cylinder)
-                        interpolatedPoints.push_back(point);
-                        interpolatedRadii.push_back(sourceRadius - n * deltaOfRadius);
+                    const vec3& previous = interpolated_points.back();
+                    if (distance2(previous, point) > epsilon<float>() * 10) {
+                        interpolated_points.push_back(point);
+                        interpolated_radii.push_back(source_radius - n * radius_step);
                     }
                 }
             }
         }
-        //push back the last vertex
-        SGraphVertexDescriptor endV = currentPath.back();
-        const vec3& prev = interpolatedPoints.back();
-        const vec3& point = simplified_skeleton_[endV].cVert;
-        if (distance2(prev, point) > epsilon<float>() * 10) { // in case of duplicated points (tiny cylinder)
-            interpolatedPoints.push_back(point);
-            interpolatedRadii.push_back(0);
+
+        // A path with a single vertex (or no sample) cannot form a cylinder.
+        if (interpolated_points.empty())
+            continue;
+
+        // Append the true end vertex if it is not already the last sample.
+        const SGraphVertexDescriptor end_v = current_path.back();
+        const vec3& previous = interpolated_points.back();
+        const vec3& end_point = simplified_skeleton_[end_v].cVert;
+        if (distance2(previous, end_point) > epsilon<float>() * 10) {
+            interpolated_points.push_back(end_point);
+            interpolated_radii.push_back(0);
         }
 
-		if (interpolatedPoints.size() < 2)
-			continue; // Too few points to construct a cylinder
+        if (interpolated_points.size() < 2)
+            continue; // Too few points to construct a cylinder.
 
-        // add vertices
-        std::vector<SGraphVertexDescriptor> vertices;
-        for (std::size_t np = 0; np < interpolatedPoints.size(); np++) {
-            SGraphVertexProp vp;
-            vp.cVert = interpolatedPoints[np];
-            vp.radius = interpolatedRadii[np];
-            SGraphVertexDescriptor v = add_vertex(vp, smoothed_skeleton_);
-            vertices.push_back(v);
+        // Add the smoothed vertices.
+        std::vector<SGraphVertexDescriptor> path_vertices;
+        for (std::size_t i = 0; i < interpolated_points.size(); ++i) {
+            SGraphVertexProp vertex_prop;
+            vertex_prop.cVert = interpolated_points[i];
+            vertex_prop.radius = interpolated_radii[i];
+            const SGraphVertexDescriptor v = add_vertex(vertex_prop, smoothed_skeleton_);
+            path_vertices.push_back(v);
         }
 
-        // add edges
-        for (std::size_t np = 0; np < vertices.size() - 1; np++) {
-            add_edge(vertices[np], vertices[np + 1], SGraphEdgeProp(), smoothed_skeleton_);
+        // Connect consecutive vertices with edges.
+        for (std::size_t i = 0; i + 1 < path_vertices.size(); ++i) {
+            add_edge(path_vertices[i], path_vertices[i + 1], SGraphEdgeProp(), smoothed_skeleton_);
         }
     }
 
@@ -318,21 +347,24 @@ bool Skeleton::smooth_skeleton()
 
 bool Skeleton::compute_branch_radius()
 {
+    // Associate cloud points with the branch they belong to.
     if (!quiet_)
         std::cout << "step 1: assign points to corresponding branch edges" << std::endl;
     assign_points_to_edges();
 
+    // The trunk gets a more accurate radius from a cylinder fit.
     if (!quiet_)
         std::cout << "step 2: fit accurate radius to the trunk" << std::endl;
     fit_trunk();
 
+    // All other branches derive their radius from the trunk radius.
     if (!quiet_)
         std::cout << "step 3: adjust the radius for all left branches" << std::endl;
-    compute_all_edges_radius(TrunkRadius_);
+    compute_all_edges_radius(trunk_radius_);
 
     if (!quiet_)
         std::cout << "finish the branches inflation!" << std::endl;
-	return true;
+    return true;
 }
 
 
@@ -340,434 +372,432 @@ bool Skeleton::add_leaves()
 {
     if (!quiet_)
         std::cout << "step 1: find leaf vertices in the tree graph" << std::endl;
-    std::vector<SGraphVertexDescriptor> leafVertices = find_end_vertices();
-	
+    std::vector<SGraphVertexDescriptor> leaf_vertices = find_end_vertices();
+
     if (!quiet_)
         std::cout << "step 2: randomly generate leaves for each leaf vertex" << std::endl;
-	//initialize
-	std::size_t nLeaves = leafVertices.size();
-	if (VecLeaves_.size() > 0)
-		VecLeaves_.clear();
-	//generate leaves for each leaf vertex
-	for (std::size_t i = 0; i < nLeaves; i++)
-	{
-		SGraphVertexDescriptor currentLeafVertex = leafVertices.at(i);
-        generate_leaves(currentLeafVertex, 0.05);
-	}
+
+    // Discard leaves generated by a previous run.
+    generated_leaves_.clear();
+
+    // Generate a small cluster of leaves at every skeleton end vertex.
+    for (std::size_t i = 0; i < leaf_vertices.size(); ++i) {
+        generate_leaves(leaf_vertices.at(i), 0.05);
+    }
 
     if (!quiet_)
         std::cout << "finish adding the leaves!" << std::endl;
-	return true;
+    return true;
 }
 
 
-void Skeleton::keep_main_skeleton(Graph *i_Graph, double subtree_Threshold)
+void Skeleton::keep_main_skeleton(Graph* i_Graph, double subtree_Threshold)
 {
-	//initialize
+    // Start from an empty simplified graph.
     simplified_skeleton_.clear();
 
-	//read vertices into the fine graph
-	std::pair<SGraphVertexIterator, SGraphVertexIterator> vp = vertices(*i_Graph);
-	for (SGraphVertexIterator cIter = vp.first; cIter != vp.second; ++cIter)
-	{
-		SGraphVertexProp pV;
-		pV.cVert = (*i_Graph)[*cIter].cVert;
-		pV.nParent = (*i_Graph)[*cIter].nParent;
-		pV.lengthOfSubtree = (*i_Graph)[*cIter].lengthOfSubtree;
-        add_vertex(pV, simplified_skeleton_);
-	}
+    // Copy all vertices (and their attributes) to the new graph. The vertex
+    // indices are preserved, so parent indices remain valid.
+    std::pair<SGraphVertexIterator, SGraphVertexIterator> vp = vertices(*i_Graph);
+    for (SGraphVertexIterator iter = vp.first; iter != vp.second; ++iter) {
+        SGraphVertexProp vertex_prop;
+        vertex_prop.cVert = (*i_Graph)[*iter].cVert;
+        vertex_prop.nParent = (*i_Graph)[*iter].nParent;
+        vertex_prop.lengthOfSubtree = (*i_Graph)[*iter].lengthOfSubtree;
+        add_vertex(vertex_prop, simplified_skeleton_);
+    }
 
-	//read main edges with sufficient subtree length
-	std::vector<SGraphVertexDescriptor> stack;
-	stack.push_back(RootV_);
-	while (true)
-	{
-		SGraphVertexDescriptor currentV = stack.back();
-		stack.pop_back();
-		std::pair<SGraphAdjacencyIterator, SGraphAdjacencyIterator> aj = adjacent_vertices(currentV, *i_Graph);
-		for (SGraphAdjacencyIterator aIter = aj.first; aIter != aj.second; ++aIter)
-		{
-			if (*aIter != (*i_Graph)[currentV].nParent)
-			{
-				double child2Current = std::sqrt((*i_Graph)[currentV].cVert.distance2((*i_Graph)[*aIter].cVert));
-				double subtreeRatio = ((*i_Graph)[*aIter].lengthOfSubtree + child2Current) / (*i_Graph)[currentV].lengthOfSubtree;
-				if (subtreeRatio >= subtree_Threshold)
-				{
-					SGraphEdgeProp pEdge;
-					SGraphEdgeDescriptor sEdge = edge(*aIter, currentV, (*i_Graph)).first;
-					pEdge.nWeight = (*i_Graph)[sEdge].nWeight;
-					pEdge.nRadius = (*i_Graph)[sEdge].nRadius;
-					pEdge.vecPoints = (*i_Graph)[sEdge].vecPoints;
-					SGraphVertexDescriptor dSource = source(sEdge, *i_Graph);
-					SGraphVertexDescriptor dTarget = target(sEdge, *i_Graph);
-                    add_edge(dSource, dTarget, pEdge, simplified_skeleton_);
-					stack.push_back(*aIter);
-				}
-			}
-		}
-		if (stack.size() == 0)
-			break;
-	}
+    // Depth-first traversal from the root. An edge is kept if the subtree
+    // below the child is large enough compared to the subtree at the parent.
+    std::vector<SGraphVertexDescriptor> stack;
+    stack.push_back(root_vertex_);
+    while (!stack.empty()) {
+        const SGraphVertexDescriptor current_v = stack.back();
+        stack.pop_back();
 
-	//update the length of subtree and weights for all vertices and edges
-    compute_length_of_subtree(&simplified_skeleton_, RootV_);
+        std::pair<SGraphAdjacencyIterator, SGraphAdjacencyIterator> adjacent = adjacent_vertices(current_v, *i_Graph);
+        for (SGraphAdjacencyIterator iter = adjacent.first; iter != adjacent.second; ++iter) {
+            if (*iter == (*i_Graph)[current_v].nParent)
+                continue; // Skip the parent edge.
+
+            const double child_length = std::sqrt((*i_Graph)[current_v].cVert.distance2((*i_Graph)[*iter].cVert));
+            const double subtree_ratio =
+                ((*i_Graph)[*iter].lengthOfSubtree + child_length) / (*i_Graph)[current_v].lengthOfSubtree;
+
+            if (subtree_ratio >= subtree_Threshold) {
+                // Copy the edge attributes to the simplified graph.
+                const SGraphEdgeDescriptor source_edge = edge(*iter, current_v, *i_Graph).first;
+                SGraphEdgeProp edge_prop;
+                edge_prop.nWeight = (*i_Graph)[source_edge].nWeight;
+                edge_prop.nRadius = (*i_Graph)[source_edge].nRadius;
+                edge_prop.vecPoints = (*i_Graph)[source_edge].vecPoints;
+
+                const SGraphVertexDescriptor source_vertex = source(source_edge, *i_Graph);
+                const SGraphVertexDescriptor target_vertex = target(source_edge, *i_Graph);
+                add_edge(source_vertex, target_vertex, edge_prop, simplified_skeleton_);
+
+                stack.push_back(*iter);
+            }
+        }
+    }
+
+    // Recompute the attributes that depend on the simplified topology.
+    compute_length_of_subtree(&simplified_skeleton_, root_vertex_);
     compute_graph_edges_weight(&simplified_skeleton_);
-    compute_all_edges_radius(TrunkRadius_);
-	return;
+    compute_all_edges_radius(trunk_radius_);
 }
 
 
 void Skeleton::merge_collapsed_edges()
 {
-	//start checking collapsed edges all over the graph
+    // Repeatedly scan all vertices and merge edges until the graph no longer
+    // changes. The order of the scan matters for the resulting topology and
+    // is therefore kept exactly as in the original implementation.
     std::pair<SGraphVertexIterator, SGraphVertexIterator> vp = vertices(simplified_skeleton_);
-	bool bChange = true;
-	int numComplex = 0;
-	while (bChange)
-	{
-		bChange = false;
-		for (SGraphVertexIterator cIter = vp.first; cIter != vp.second; ++cIter)
-		{
-			SGraphVertexDescriptor dVertex = *cIter;
-			//if the current vertex has multiple children vertices
-            if ((out_degree(dVertex, simplified_skeleton_) > 2) ||
-            ((simplified_skeleton_[dVertex].nParent == dVertex) && (out_degree(dVertex, simplified_skeleton_) > 1)))
-			{
-                if (check_overlap_child_vertex(&simplified_skeleton_, dVertex))
-				{
-					bChange = true;
-					numComplex++;
-				}
-			}
-			//if the current vertex has only one single child vertex
-            else if ((out_degree(dVertex, simplified_skeleton_) == 2) &&
-            (simplified_skeleton_[dVertex].nParent != dVertex))
-			{
-                if (check_single_child_vertex(&simplified_skeleton_, dVertex))
-				{
-					bChange = true;
-					numComplex++;
-				}
-			}
-		}
-	}
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (SGraphVertexIterator iter = vp.first; iter != vp.second; ++iter) {
+            const SGraphVertexDescriptor vertex_d = *iter;
 
-	//update the length of subtree and weights for all vertices and edges
-    compute_length_of_subtree(&simplified_skeleton_, RootV_);
+            // A branch point (or the root) can have overlapping children.
+            if ((out_degree(vertex_d, simplified_skeleton_) > 2) ||
+                ((simplified_skeleton_[vertex_d].nParent == vertex_d) &&
+                 (out_degree(vertex_d, simplified_skeleton_) > 1))) {
+                if (check_overlap_child_vertex(&simplified_skeleton_, vertex_d))
+                    changed = true;
+            }
+            // A non-root vertex with exactly one child may be redundant.
+            else if ((out_degree(vertex_d, simplified_skeleton_) == 2) &&
+                     (simplified_skeleton_[vertex_d].nParent != vertex_d)) {
+                if (check_single_child_vertex(&simplified_skeleton_, vertex_d))
+                    changed = true;
+            }
+        }
+    }
+
+    // Recompute the attributes that depend on the simplified topology.
+    compute_length_of_subtree(&simplified_skeleton_, root_vertex_);
     compute_graph_edges_weight(&simplified_skeleton_);
-    compute_all_edges_radius(TrunkRadius_);
-
-	return;
+    compute_all_edges_radius(trunk_radius_);
 }
 
 
 bool Skeleton::check_overlap_child_vertex(Graph* i_Graph, SGraphVertexDescriptor i_dVertex)
 {
-	//initialize
-	double nMinMergeValue = DBL_MAX;
-	std::vector<SGraphVertexDescriptor> vecChilds;
-	SGraphVertexDescriptor sourceV;
-	SGraphVertexDescriptor targetV;
+    double min_merge_value = DBL_MAX;
+    std::vector<SGraphVertexDescriptor> children;
+    SGraphVertexDescriptor source_vertex;
+    SGraphVertexDescriptor target_vertex;
 
-	//find all children vertices of the input vertex and push them into the vector
-	std::pair<SGraphOutEdgeIterator, SGraphOutEdgeIterator> listAdj = out_edges(i_dVertex, (*i_Graph));
-	for (SGraphOutEdgeIterator cIter = listAdj.first; cIter != listAdj.second; ++cIter)
-	{
-		SGraphVertexDescriptor currentV;
-		if (source(*cIter, *i_Graph) == i_dVertex) 
-			currentV = target(*cIter, *i_Graph);
-		else if (target(*cIter, *i_Graph) == i_dVertex)
-			currentV = source(*cIter, *i_Graph);
-		//if the current vertex is not the parent
-		if ((*i_Graph)[currentV].nParent == i_dVertex) 
-			vecChilds.push_back(currentV);
-	}
+    // Collect all children of the input vertex (i.e., its non-parent neighbors).
+    std::pair<SGraphOutEdgeIterator, SGraphOutEdgeIterator> incident = out_edges(i_dVertex, *i_Graph);
+    for (SGraphOutEdgeIterator iter = incident.first; iter != incident.second; ++iter) {
+        SGraphVertexDescriptor neighbor;
+        if (source(*iter, *i_Graph) == i_dVertex)
+            neighbor = target(*iter, *i_Graph);
+        else if (target(*iter, *i_Graph) == i_dVertex)
+            neighbor = source(*iter, *i_Graph);
 
-	//traverse the children vertices and find all possible pairs
-	for (int i = 0; i < vecChilds.size() - 1; i++)
-	{
-		for (int j = i + 1; j < vecChilds.size(); j++)
-		{
-			//get the current children pair and compute the merge value
-			SGraphVertexDescriptor vi = vecChilds[i];
-			SGraphVertexDescriptor vj = vecChilds[j];
-            double merge_i2j = compute_merge_value(i_Graph, vi, vj);
-            double merge_j2i = compute_merge_value(i_Graph, vj, vi);
+        if ((*i_Graph)[neighbor].nParent == i_dVertex)
+            children.push_back(neighbor);
+    }
 
-			//check and identify the pair with least similarity value
-			if (merge_i2j < merge_j2i && merge_i2j < nMinMergeValue)
-			{
-				nMinMergeValue = merge_i2j;
-				sourceV = vi;
-				targetV = vj;
-			}
-			else if (merge_j2i < merge_i2j && merge_j2i < nMinMergeValue)
-			{
-				nMinMergeValue = merge_j2i;
-				sourceV = vj;
-				targetV = vi;
-			}
-		}
-	}
+    // Find the pair of children that can be merged best. Both merge
+    // directions are evaluated because the merge value is asymmetric.
+    const int num_children = static_cast<int>(children.size());
+    for (int i = 0; i < num_children - 1; ++i) {
+        for (int j = i + 1; j < num_children; ++j) {
+            const SGraphVertexDescriptor child_i = children[i];
+            const SGraphVertexDescriptor child_j = children[j];
+            const double merge_i_to_j = compute_merge_value(i_Graph, child_i, child_j);
+            const double merge_j_to_i = compute_merge_value(i_Graph, child_j, child_i);
 
-	//if the merge value is too large, then don't merge
-	if (nMinMergeValue > 1.0) 
-		return false;
-	else
-        return merge_vertices(i_Graph, sourceV, targetV, 0.5, 0.5);
+            if (merge_i_to_j < merge_j_to_i && merge_i_to_j < min_merge_value) {
+                min_merge_value = merge_i_to_j;
+                source_vertex = child_i;
+                target_vertex = child_j;
+            }
+            else if (merge_j_to_i < merge_i_to_j && merge_j_to_i < min_merge_value) {
+                min_merge_value = merge_j_to_i;
+                source_vertex = child_j;
+                target_vertex = child_i;
+            }
+        }
+    }
+
+    // A large merge value means the children are too dissimilar; keep both.
+    if (min_merge_value > 1.0)
+        return false;
+
+    return merge_vertices(i_Graph, source_vertex, target_vertex, 0.5, 0.5);
 }
 
 
 bool Skeleton::check_single_child_vertex(Graph* i_Graph, SGraphVertexDescriptor i_dVertex)
 {
-	//find the only child of the current vertex
-	SGraphVertexDescriptor childV;
-	std::pair<SGraphOutEdgeIterator, SGraphOutEdgeIterator> listAdj = out_edges(i_dVertex, (*i_Graph));
-	for (SGraphOutEdgeIterator cIter = listAdj.first; cIter != listAdj.second; ++cIter)
-	{
-		SGraphVertexDescriptor currentV;
-		if (source(*cIter, *i_Graph) == i_dVertex)
-			currentV = target(*cIter, *i_Graph);
-		else if (target(*cIter, *i_Graph) == i_dVertex)
-			currentV = source(*cIter, *i_Graph);
-		//if the current vertex is not the parent
-		if ((*i_Graph)[currentV].nParent == i_dVertex)
-			childV = currentV;
-	}
+    // Find the only child of the current vertex.
+    SGraphVertexDescriptor child_vertex;
+    std::pair<SGraphOutEdgeIterator, SGraphOutEdgeIterator> incident = out_edges(i_dVertex, *i_Graph);
+    for (SGraphOutEdgeIterator iter = incident.first; iter != incident.second; ++iter) {
+        SGraphVertexDescriptor neighbor;
+        if (source(*iter, *i_Graph) == i_dVertex)
+            neighbor = target(*iter, *i_Graph);
+        else if (target(*iter, *i_Graph) == i_dVertex)
+            neighbor = source(*iter, *i_Graph);
 
-	//compute the distance between the current vertex and the line of its parent and child
-	SGraphVertexDescriptor parentV = (*i_Graph)[i_dVertex].nParent;
-	vec3 pParent = (*i_Graph)[parentV].cVert;
-	vec3 pCurrent = (*i_Graph)[i_dVertex].cVert;
-	vec3 pChild = (*i_Graph)[childV].cVert;
-	vec3 pCross = cross(pCurrent - pParent, pCurrent - pChild);
-	double distance = pCross.length()/(pParent - pChild).length();
+        if ((*i_Graph)[neighbor].nParent == i_dVertex)
+            child_vertex = neighbor;
+    }
 
-	//determine the merging threshold and check if current vertex can be merged or not
-	double r = (*i_Graph)[edge(i_dVertex, parentV, *i_Graph).first].nRadius;
-	if (distance >= 1.0 * r) 
-		return false;
-	else
-	{
-		//clear the current vertex
-		(*i_Graph)[childV].nParent = parentV;
-		(*i_Graph)[parentV].lengthOfSubtree = (*i_Graph)[childV].lengthOfSubtree + (pParent - pChild).length();
-		clear_vertex(i_dVertex, *i_Graph);
-		SGraphEdgeProp pEdge;
-		pEdge.nWeight = ((*i_Graph)[childV].lengthOfSubtree + (*i_Graph)[parentV].lengthOfSubtree) / 2.0;
-		pEdge.nRadius = r;
-		add_edge(childV, parentV, pEdge, *i_Graph);
-		return true;
-	}
+    // Distance from the current vertex to the line through its parent and
+    // child. A small distance means the vertex is almost collinear.
+    const SGraphVertexDescriptor parent_vertex = (*i_Graph)[i_dVertex].nParent;
+    const vec3 parent_pos = (*i_Graph)[parent_vertex].cVert;
+    const vec3 current_pos = (*i_Graph)[i_dVertex].cVert;
+    const vec3 child_pos = (*i_Graph)[child_vertex].cVert;
+    const vec3 cross_product = cross(current_pos - parent_pos, current_pos - child_pos);
+    const double distance = cross_product.length() / (parent_pos - child_pos).length();
+
+    // The tolerance is the radius of the edge from the current vertex to its
+    // parent.
+    const double radius = (*i_Graph)[edge(i_dVertex, parent_vertex, *i_Graph).first].nRadius;
+    if (distance >= 1.0 * radius)
+        return false;
+
+    // Remove the current vertex and connect its parent directly to its child.
+    (*i_Graph)[child_vertex].nParent = parent_vertex;
+    (*i_Graph)[parent_vertex].lengthOfSubtree =
+        (*i_Graph)[child_vertex].lengthOfSubtree + (parent_pos - child_pos).length();
+    clear_vertex(i_dVertex, *i_Graph);
+
+    SGraphEdgeProp edge_prop;
+    edge_prop.nWeight =
+        ((*i_Graph)[child_vertex].lengthOfSubtree + (*i_Graph)[parent_vertex].lengthOfSubtree) / 2.0;
+    edge_prop.nRadius = radius;
+    add_edge(child_vertex, parent_vertex, edge_prop, *i_Graph);
+    return true;
 }
 
 
-bool Skeleton::merge_vertices(Graph* i_Graph, SGraphVertexDescriptor i_dSource, SGraphVertexDescriptor i_dTarget, double i_wSource, double i_wTarget)
+bool Skeleton::merge_vertices(Graph* i_Graph, SGraphVertexDescriptor i_dSource,
+                              SGraphVertexDescriptor i_dTarget, double i_wSource,
+                              double i_wTarget)
 {
-	//initialize
-	std::set<SGraphVertexDescriptor> sGroupVertices;
-	std::map<SGraphVertexDescriptor, double> mapAdjToRadius;
-	std::pair<SGraphAdjacencyIterator, SGraphAdjacencyIterator> adjList;
+    std::set<SGraphVertexDescriptor> group_vertices;
+    std::map<SGraphVertexDescriptor, double> adjacent_radii;
+    std::pair<SGraphAdjacencyIterator, SGraphAdjacencyIterator> adjacency;
 
-	//put all vertices adjacent to source vertex or target vertex
-	adjList = adjacent_vertices(i_dSource, *i_Graph);
-	sGroupVertices.insert(adjList.first, adjList.second);
-	adjList = adjacent_vertices(i_dTarget, *i_Graph);
-	sGroupVertices.insert(adjList.first, adjList.second);
+    // Collect all vertices adjacent to either the source or the target.
+    adjacency = adjacent_vertices(i_dSource, *i_Graph);
+    group_vertices.insert(adjacency.first, adjacency.second);
+    adjacency = adjacent_vertices(i_dTarget, *i_Graph);
+    group_vertices.insert(adjacency.first, adjacency.second);
 
-	//map the radius to the corresponding vertex
-	for (std::set<SGraphVertexDescriptor>::const_iterator cIter = sGroupVertices.begin(); cIter != sGroupVertices.end(); ++cIter)
-	{
-		double mapRadius;
-		//if the current vertex is connected to both the sourceV and targetV
-		if ((edge(*cIter, i_dTarget, *i_Graph).second) && (edge(*cIter, i_dSource, *i_Graph).second))
-		{
-			double sourceRadius = (*i_Graph)[edge(*cIter, i_dSource, *i_Graph).first].nRadius;
-			double targetRadius = (*i_Graph)[edge(*cIter, i_dTarget, *i_Graph).first].nRadius;
-            mapRadius = std::max(sourceRadius, targetRadius);
-		}
-		//if the current vertex is connected only to the targetV
-		else if (edge(*cIter, i_dTarget, *i_Graph).second)
-		{
-			mapRadius = (*i_Graph)[edge(*cIter, i_dTarget, *i_Graph).first].nRadius;
-		}
-		//if the current vertex is connected only to the sourceV
-		else if (edge(*cIter, i_dSource, *i_Graph).second)
-		{
-			mapRadius = (*i_Graph)[edge(*cIter, i_dSource, *i_Graph).first].nRadius;
-		}
-		std::pair<SGraphVertexDescriptor, float> p(*cIter, static_cast<float>(mapRadius));
-		mapAdjToRadius.insert(p);
-	}
+    // Determine the radius that each adjacent vertex keeps after the merge.
+    for (std::set<SGraphVertexDescriptor>::const_iterator iter = group_vertices.begin();
+         iter != group_vertices.end(); ++iter) {
+        double radius;
+        const bool connected_to_target = edge(*iter, i_dTarget, *i_Graph).second;
+        const bool connected_to_source = edge(*iter, i_dSource, *i_Graph).second;
 
-	//create a new vertex and merge two old vertices
-	SGraphVertexProp pV;
-	pV.nParent = (*i_Graph)[i_dTarget].nParent;
-	pV.lengthOfSubtree = std::max((*i_Graph)[i_dSource].lengthOfSubtree, (*i_Graph)[i_dTarget].lengthOfSubtree);
-	vec3 pSource, pTarget, pNew;
-	pSource = (*i_Graph)[i_dSource].cVert;
-	pTarget = (*i_Graph)[i_dTarget].cVert;
-	if (pV.lengthOfSubtree == 0)
-		pNew = (i_wSource * pSource + i_wTarget * pTarget) / (i_wSource + i_wTarget);
-	else
-	{
-		pNew = i_wSource * pSource*(*i_Graph)[i_dSource].lengthOfSubtree + i_wTarget * pTarget*(*i_Graph)[i_dTarget].lengthOfSubtree;
-		pNew = pNew / (i_wSource*(*i_Graph)[i_dSource].lengthOfSubtree + i_wTarget * (*i_Graph)[i_dTarget].lengthOfSubtree);
-	}
-	pV.cVert = pNew;
+        if (connected_to_target && connected_to_source) {
+            // Keep the thicker of the two edges.
+            const double source_radius = (*i_Graph)[edge(*iter, i_dSource, *i_Graph).first].nRadius;
+            const double target_radius = (*i_Graph)[edge(*iter, i_dTarget, *i_Graph).first].nRadius;
+            radius = std::max(source_radius, target_radius);
+        }
+        else if (connected_to_target) {
+            radius = (*i_Graph)[edge(*iter, i_dTarget, *i_Graph).first].nRadius;
+        }
+        else if (connected_to_source) {
+            radius = (*i_Graph)[edge(*iter, i_dSource, *i_Graph).first].nRadius;
+        }
 
-	// remove old vertices from cGraph
-	clear_vertex(i_dSource, *i_Graph);
-	clear_vertex(i_dTarget, *i_Graph);
-	(*i_Graph)[i_dTarget] = pV;
+        // The original code stores the radius as a float before inserting it
+        // into the double-valued map. Keep this conversion: it is part of the
+        // numerical behavior of the reconstruction.
+        const std::pair<SGraphVertexDescriptor, float> entry(*iter, static_cast<float>(radius));
+        adjacent_radii.insert(entry);
+    }
 
-	//update info for all adjacent vertices
-	for (std::set<SGraphVertexDescriptor>::const_iterator cIter = sGroupVertices.begin(); cIter != sGroupVertices.end(); ++cIter)
-	{
-		if ((i_dSource != *cIter) && (i_dTarget != *cIter))
-		{
-			SGraphEdgeProp pEdge;
-			pEdge.nRadius = mapAdjToRadius.find(*cIter)->second;
-			add_edge(i_dTarget, *cIter, pEdge, *i_Graph);
-			if (((*i_Graph)[*cIter].nParent == i_dSource) || ((*i_Graph)[*cIter].nParent == i_dTarget))
-				(*i_Graph)[*cIter].nParent = i_dTarget;
-			SGraphVertexDescriptor parentV = (*i_Graph)[*cIter].nParent;
-			pEdge.nWeight = (pV.lengthOfSubtree + (*i_Graph)[parentV].lengthOfSubtree) / 2.0;
-		}
-	}
+    // Create the merged vertex. Its position is a weighted average of the two
+    // old vertices (weighted by their subtree lengths if available).
+    SGraphVertexProp vertex_prop;
+    vertex_prop.nParent = (*i_Graph)[i_dTarget].nParent;
+    vertex_prop.lengthOfSubtree =
+        std::max((*i_Graph)[i_dSource].lengthOfSubtree, (*i_Graph)[i_dTarget].lengthOfSubtree);
 
-	return true;
+    const vec3 source_pos = (*i_Graph)[i_dSource].cVert;
+    const vec3 target_pos = (*i_Graph)[i_dTarget].cVert;
+    vec3 new_pos;
+    if (vertex_prop.lengthOfSubtree == 0) {
+        new_pos = (i_wSource * source_pos + i_wTarget * target_pos) / (i_wSource + i_wTarget);
+    }
+    else {
+        new_pos = i_wSource * source_pos * (*i_Graph)[i_dSource].lengthOfSubtree +
+                  i_wTarget * target_pos * (*i_Graph)[i_dTarget].lengthOfSubtree;
+        new_pos = new_pos / (i_wSource * (*i_Graph)[i_dSource].lengthOfSubtree +
+                             i_wTarget * (*i_Graph)[i_dTarget].lengthOfSubtree);
+    }
+    vertex_prop.cVert = new_pos;
+
+    // Remove the old vertices and store the merged vertex at the target index.
+    clear_vertex(i_dSource, *i_Graph);
+    clear_vertex(i_dTarget, *i_Graph);
+    (*i_Graph)[i_dTarget] = vertex_prop;
+
+    // Reconnect the surviving neighbors to the merged vertex.
+    for (std::set<SGraphVertexDescriptor>::const_iterator iter = group_vertices.begin();
+         iter != group_vertices.end(); ++iter) {
+        if ((i_dSource == *iter) || (i_dTarget == *iter))
+            continue;
+
+        SGraphEdgeProp edge_prop;
+        edge_prop.nRadius = adjacent_radii.find(*iter)->second;
+        add_edge(i_dTarget, *iter, edge_prop, *i_Graph);
+
+        // Re-parent children of the removed source vertex.
+        if (((*i_Graph)[*iter].nParent == i_dSource) || ((*i_Graph)[*iter].nParent == i_dTarget))
+            (*i_Graph)[*iter].nParent = i_dTarget;
+
+        const SGraphVertexDescriptor parent_vertex = (*i_Graph)[*iter].nParent;
+        edge_prop.nWeight =
+            (vertex_prop.lengthOfSubtree + (*i_Graph)[parent_vertex].lengthOfSubtree) / 2.0;
+    }
+
+    return true;
 }
 
 
 void Skeleton::compute_delaunay_weight()
 {
-	//set the weight as the length of the edge 
+    // The Delaunay edge weight is the squared length of the edge. (This is
+    // what the rest of the pipeline expects; do not replace it by `length()`.)
     std::pair<SGraphEdgeIterator, SGraphEdgeIterator> ep = edges(delaunay_);
-	SGraphVertexDescriptor dVertex1, dVertex2;
-	vec3 pVertex1, pVertex2;
-	for (SGraphEdgeIterator cIter = ep.first; cIter != ep.second; ++cIter)
-	{
-        dVertex1 = source(*cIter, delaunay_);
-        dVertex2 = target(*cIter, delaunay_);
-        pVertex1 = (delaunay_)[dVertex1].cVert;
-        pVertex2 = (delaunay_)[dVertex2].cVert;
-        (delaunay_)[*cIter].nWeight = pVertex2.distance2(pVertex1);
-	}
-	return;
+    for (SGraphEdgeIterator iter = ep.first; iter != ep.second; ++iter) {
+        const SGraphVertexDescriptor vertex1 = source(*iter, delaunay_);
+        const SGraphVertexDescriptor vertex2 = target(*iter, delaunay_);
+        const vec3 position1 = delaunay_[vertex1].cVert;
+        const vec3 position2 = delaunay_[vertex2].cVert;
+        delaunay_[*iter].nWeight = position2.distance2(position1);
+    }
 }
 
 
 void Skeleton::compute_root_vertex(Graph* i_Graph)
 {
-	if (!i_Graph)
-	{
-		std::cout << "first create the graph!" << std::endl;
-		return;
-	}
+    if (!i_Graph) {
+        std::cout << "first create the graph!" << std::endl;
+        return;
+    }
 
-	//the root vertex is set as the lowest vertex
-	std::pair<SGraphVertexIterator, SGraphVertexIterator> vp = vertices(*i_Graph);
-	SGraphVertexDescriptor initialVertex = *(vp.first);
-	vec3 pCurrent, pOther;
-	for (SGraphVertexIterator cIter = vp.first; cIter != vp.second; ++cIter)
-	{
-		pCurrent = (*i_Graph)[initialVertex].cVert;
-		pOther = (*i_Graph)[*cIter].cVert;
-		if (pOther.z < pCurrent.z)
-			initialVertex = *cIter;
-	}
+    // The root is the lowest vertex (smallest z coordinate).
+    std::pair<SGraphVertexIterator, SGraphVertexIterator> vp = vertices(*i_Graph);
+    SGraphVertexDescriptor root = *(vp.first);
+    for (SGraphVertexIterator iter = vp.first; iter != vp.second; ++iter) {
+        const vec3 current_pos = (*i_Graph)[root].cVert;
+        const vec3 other_pos = (*i_Graph)[*iter].cVert;
+        if (other_pos.z < current_pos.z)
+            root = *iter;
+    }
 
-	RootV_ = initialVertex;
-	return;
+    root_vertex_ = root;
 }
 
 
 void Skeleton::compute_length_of_subtree(Graph* i_Graph, SGraphVertexDescriptor i_dVertex)
 {
-	(*i_Graph)[i_dVertex].lengthOfSubtree = 0.0;
-	std::pair<SGraphAdjacencyIterator, SGraphAdjacencyIterator> adjacency = adjacent_vertices(i_dVertex, *i_Graph);
-	for (SGraphAdjacencyIterator cIter = adjacency.first; cIter != adjacency.second; ++cIter)
-	{
-		if (*cIter != (*i_Graph)[i_dVertex].nParent)
-		{
-            compute_length_of_subtree(i_Graph, *cIter);
-			vec3 pChild = (*i_Graph)[*cIter].cVert;
-			vec3 pCurrent = (*i_Graph)[i_dVertex].cVert;
-			double distance = std::sqrt(pCurrent.distance2(pChild));
-			double child_Length = (*i_Graph)[*cIter].lengthOfSubtree + distance;
-            if (i_Graph == &MST_)
-				(*i_Graph)[i_dVertex].lengthOfSubtree += child_Length;
-			//for fine graph, a different way is used to compute the length to better represent the radius
-            else if (i_Graph == &simplified_skeleton_)
-			{
-				if ((*i_Graph)[i_dVertex].lengthOfSubtree < child_Length)
-					(*i_Graph)[i_dVertex].lengthOfSubtree = child_Length;
-			}
-		}
-	}
+    (*i_Graph)[i_dVertex].lengthOfSubtree = 0.0;
 
-	return;
+    // Recurse into all children (i.e., all neighbors except the parent).
+    std::pair<SGraphAdjacencyIterator, SGraphAdjacencyIterator> adjacency =
+        adjacent_vertices(i_dVertex, *i_Graph);
+    for (SGraphAdjacencyIterator iter = adjacency.first; iter != adjacency.second; ++iter) {
+        if (*iter == (*i_Graph)[i_dVertex].nParent)
+            continue;
+
+        compute_length_of_subtree(i_Graph, *iter);
+
+        const vec3 child_pos = (*i_Graph)[*iter].cVert;
+        const vec3 current_pos = (*i_Graph)[i_dVertex].cVert;
+        const double distance = std::sqrt(current_pos.distance2(child_pos));
+        const double child_length = (*i_Graph)[*iter].lengthOfSubtree + distance;
+
+        if (i_Graph == &mst_) {
+            // For the MST, the subtree length is the sum of all child lengths.
+            (*i_Graph)[i_dVertex].lengthOfSubtree += child_length;
+        }
+        else if (i_Graph == &simplified_skeleton_) {
+            // For the simplified graph, use the longest path to better
+            // represent the branch radius.
+            if ((*i_Graph)[i_dVertex].lengthOfSubtree < child_length)
+                (*i_Graph)[i_dVertex].lengthOfSubtree = child_length;
+        }
+    }
 }
 
 
 void Skeleton::compute_graph_edges_weight(Graph* i_Graph)
 {
-	std::pair<SGraphEdgeIterator, SGraphEdgeIterator> ep = edges(*i_Graph);
-	for (SGraphEdgeIterator eIter = ep.first; eIter != ep.second; ++eIter)
-	{
-		double subtreeWeight = (*i_Graph)[source(*eIter, *i_Graph)].lengthOfSubtree + (*i_Graph)[target(*eIter, *i_Graph)].lengthOfSubtree;
-		(*i_Graph)[*eIter].nWeight = subtreeWeight / 2.0;
-	}
-
-	return;
+    // The edge weight is the average subtree length of its two end vertices.
+    std::pair<SGraphEdgeIterator, SGraphEdgeIterator> ep = edges(*i_Graph);
+    for (SGraphEdgeIterator iter = ep.first; iter != ep.second; ++iter) {
+        const double subtree_weight =
+            (*i_Graph)[source(*iter, *i_Graph)].lengthOfSubtree +
+            (*i_Graph)[target(*iter, *i_Graph)].lengthOfSubtree;
+        (*i_Graph)[*iter].nWeight = subtree_weight / 2.0;
+    }
 }
 
 
 void Skeleton::compute_all_edges_radius(double trunkRadius)
 {
-	//find the trunk edge
-	SGraphEdgeDescriptor trunkE;
-    std::pair<SGraphOutEdgeIterator, SGraphOutEdgeIterator> listAdj = out_edges(RootV_, simplified_skeleton_);
-	for (SGraphOutEdgeIterator eIter = listAdj.first; eIter != listAdj.second; ++eIter)
-	{
-		trunkE = *eIter;
-		break;
-	}
+    // Use the first edge at the root as the trunk edge.
+    SGraphEdgeDescriptor trunk_edge;
+    std::pair<SGraphOutEdgeIterator, SGraphOutEdgeIterator> incident =
+        out_edges(root_vertex_, simplified_skeleton_);
+    for (SGraphOutEdgeIterator iter = incident.first; iter != incident.second; ++iter) {
+        trunk_edge = *iter;
+        break;
+    }
 
-	//assign the radius to the rest branches
-    double avrRadius = trunkRadius / pow(simplified_skeleton_[trunkE].nWeight, 1.1);
+    // Scale all radii according to the edge weights. The exponent 1.1 is part
+    // of the original reconstruction method.
+    const double average_radius = trunkRadius / pow(simplified_skeleton_[trunk_edge].nWeight, 1.1);
     std::pair<SGraphEdgeIterator, SGraphEdgeIterator> ep = edges(simplified_skeleton_);
-	for (SGraphEdgeIterator eIter = ep.first; eIter != ep.second; ++eIter)
-	{
-        simplified_skeleton_[*eIter].nRadius = pow(simplified_skeleton_[*eIter].nWeight, 1.1) * avrRadius;
-	}
-
-	return;
+    for (SGraphEdgeIterator iter = ep.first; iter != ep.second; ++iter) {
+        simplified_skeleton_[*iter].nRadius =
+            pow(simplified_skeleton_[*iter].nWeight, 1.1) * average_radius;
+    }
 }
 
 
-double Skeleton::compute_merge_value(Graph* i_Graph, SGraphVertexDescriptor i_dSource, SGraphVertexDescriptor i_dTarget)
+double Skeleton::compute_merge_value(Graph* i_Graph, SGraphVertexDescriptor i_dSource,
+                                     SGraphVertexDescriptor i_dTarget)
 {
-	//the input two vertices must share the same parent
-	assert((*i_Graph)[i_dSource].nParent == (*i_Graph)[i_dTarget].nParent);
+    // The two vertices must share the same parent.
+    assert((*i_Graph)[i_dSource].nParent == (*i_Graph)[i_dTarget].nParent);
 
-	//compute the merge value from source V to target V
-	SGraphVertexDescriptor parentV = (*i_Graph)[i_dSource].nParent;
-	vec3 dirSource = (*i_Graph)[i_dSource].cVert - (*i_Graph)[parentV].cVert;
-	vec3 dirTarget = (*i_Graph)[i_dTarget].cVert - (*i_Graph)[parentV].cVert;
-	double nLengthSource = dirSource.length();
-	double nLengthTarget = dirTarget.length();
-	dirSource.normalize();
-	dirTarget.normalize();
-	double alpha = dot(dirSource, dirTarget);
-	double nRadiusTarget = (*i_Graph)[edge(i_dTarget, parentV, (*i_Graph)).first].nRadius;
-	
-	//if the angle is smaller than 25 degrees
-	if (alpha > 0.9)
-		if(nLengthSource/nLengthTarget >= 0.5 && nLengthSource / nLengthTarget <= 2)
-			return nLengthSource * sin(acos(alpha)) / nRadiusTarget;
-	//if the angle is too large, then don't merge for this moment
+    // Compute the merge value from the source vertex to the target vertex.
+    const SGraphVertexDescriptor parent_vertex = (*i_Graph)[i_dSource].nParent;
+    vec3 source_direction = (*i_Graph)[i_dSource].cVert - (*i_Graph)[parent_vertex].cVert;
+    vec3 target_direction = (*i_Graph)[i_dTarget].cVert - (*i_Graph)[parent_vertex].cVert;
+    const double source_length = source_direction.length();
+    const double target_length = target_direction.length();
+    source_direction.normalize();
+    target_direction.normalize();
+    const double alpha = dot(source_direction, target_direction);
+    const double target_radius = (*i_Graph)[edge(i_dTarget, parent_vertex, *i_Graph).first].nRadius;
+
+    // Only merge if the angle is smaller than ~25 degrees and the lengths are
+    // comparable (ratio between 0.5 and 2).
+    if (alpha > 0.9) {
+        if (source_length / target_length >= 0.5 && source_length / target_length <= 2)
+            return source_length * sin(acos(alpha)) / target_radius;
+    }
+
+    // Too large an angle (or too different lengths): do not merge.
     return DBL_MAX;
 }
 
@@ -776,502 +806,534 @@ std::vector<Vector3D> Skeleton::centralize_main_points(PointCloud* cloud)
 {
     if (!quiet_)
         std::cout << "start centralizing the main-branch points" << std::endl;
-	
-	//retrive the points from the raw point cloud
-	int nPt = cloud->n_vertices();
-	if (Points_)
-		delete Points_;
-	Points_ = new Vector3D[nPt];
-	PointCloud::VertexProperty<vec3> pts = cloud->get_vertex_property<vec3>("v:point");
-	int Count = 0;
-	for (auto v : cloud->vertices())
-	{
-		Points_[Count].x = pts[v].x;
-		Points_[Count].y = pts[v].y;
-		Points_[Count].z = pts[v].z;
-		Count++;
-	}
-	KDtree_ = new KdTree(Points_, nPt, 16);
 
-	//compute the density of each point 
-	std::vector<double> densityList;
-	std::vector<Vector3D> vertices;
+    // Copy the input points into a plain array and build a kd-tree over them.
+    const int num_points = cloud->n_vertices();
+
+    delete[] cloud_points_;
+    cloud_points_ = new Vector3D[num_points];
+
+    PointCloud::VertexProperty<vec3> points = cloud->get_vertex_property<vec3>("v:point");
+    int count = 0;
+    for (auto v : cloud->vertices()) {
+        cloud_points_[count].x = points[v].x;
+        cloud_points_[count].y = points[v].y;
+        cloud_points_[count].z = points[v].z;
+        ++count;
+    }
+
+    delete kd_tree_;
+    kd_tree_ = new KdTree(cloud_points_, num_points, 16);
+
+    // Estimate the density around every point. The query radius shrinks with
+    // the distance from the root: the trunk is sampled more densely than the
+    // crown.
+    std::vector<double> density_list;
+    std::vector<Vector3D> vertices;
     obtain_initial_radius(cloud);
-	for (int i = 0; i < nPt; i++)
-	{
-		Vector3D pCurrent = Points_[i];
-		double density = 0.0;
-		double distance = (pCurrent - RootPos_).normalize();
-		double threshold = TrunkRadius_ * (1 - distance / BoundingDistance_); //get the query distance
-		KDtree_->queryRange(pCurrent, threshold, true);
-		int neighbourSize = KDtree_->getNOfFoundNeighbours();
-		if (threshold != 0) 
-			density = neighbourSize / threshold;
-		densityList.push_back(density);
-	}
 
-	// for each point, check if it will be centralized or not
-	double epsilon = 0.5;
-	for (int j = 0; j < nPt; j++)
-	{
-		Vector3D pCurrent = Points_[j];
-		double distance = (pCurrent - RootPos_).normalize();
-        if (distance != 0) // the point is not the root
-        {
-            //the point doesn't lie far from the root
-            if (distance < epsilon * BoundingDistance_) {
-                double ptDensity = densityList[j];
-                double dendiff = 0.0;
-                Vector3D pSum(0, 0, 0);
-                double threshold = TrunkRadius_ * (1 - distance / BoundingDistance_);
-                KDtree_->queryRange(pCurrent, threshold, true);
-                int neighbourSize = KDtree_->getNOfFoundNeighbours();
-                for (int np = 0; np < neighbourSize; np++) {
-                    int pointIndex = KDtree_->getNeighbourPositionIndex(np);
-                    double currentDensity = densityList[pointIndex];
-                    Vector3D pCurrent = Points_[pointIndex];
-                    pSum += pCurrent;
-                    dendiff += abs(currentDensity - ptDensity);
+    for (int i = 0; i < num_points; ++i) {
+        const Vector3D current_point = cloud_points_[i];
+        double density = 0.0;
+
+        // `normalize()` on the temporary returns its length.
+        const double distance = (current_point - root_position_).normalize();
+        const double threshold = trunk_radius_ * (1 - distance / bounding_distance_); // query radius
+
+        kd_tree_->queryRange(current_point, threshold, true);
+        const int neighbour_count = kd_tree_->getNOfFoundNeighbours();
+        if (threshold != 0)
+            density = neighbour_count / threshold;
+        density_list.push_back(density);
+    }
+
+    // Decide for each point whether it should be moved to the local centroid.
+    const double epsilon_ratio = 0.5;
+    for (int j = 0; j < num_points; ++j) {
+        const Vector3D current_point = cloud_points_[j];
+        const double distance = (current_point - root_position_).normalize();
+
+        if (distance != 0) { // the point is not the root
+            // Only points close to the root can be centralized.
+            if (distance < epsilon_ratio * bounding_distance_) {
+                const double point_density = density_list[j];
+                double density_difference = 0.0;
+                Vector3D point_sum(0, 0, 0);
+
+                const double threshold = trunk_radius_ * (1 - distance / bounding_distance_);
+                kd_tree_->queryRange(current_point, threshold, true);
+                const int neighbour_count = kd_tree_->getNOfFoundNeighbours();
+
+                for (int np = 0; np < neighbour_count; ++np) {
+                    const int point_index = kd_tree_->getNeighbourPositionIndex(np);
+                    const double neighbour_density = density_list[point_index];
+                    const Vector3D neighbour_point = cloud_points_[point_index];
+
+                    point_sum += neighbour_point;
+                    // Keep the original `abs` call: replacing it by a
+                    // floating-point absolute value would change the results.
+                    density_difference += abs(neighbour_density - point_density);
                 }
-                // compute average
-                dendiff = dendiff / neighbourSize;
-                // (looks weird but we do need this) kind of normalization
-                dendiff = dendiff / neighbourSize;
-                pSum = pSum / neighbourSize;
-                if (dendiff < 0.6) {
-                    vertices.push_back(pSum);
+
+                // Average the density difference and the point position.
+                density_difference = density_difference / neighbour_count;
+                // The original implementation divides by the neighbour count
+                // twice; this normalization is intentional.
+                density_difference = density_difference / neighbour_count;
+                point_sum = point_sum / neighbour_count;
+
+                // If the local density is sufficiently uniform, replace the
+                // point by the centroid of its neighborhood.
+                if (density_difference < 0.6) {
+                    vertices.push_back(point_sum);
                     continue;
                 }
             }
-		}
-		vertices.push_back(pCurrent);
-	}
+        }
 
-	return vertices;
+        vertices.push_back(current_point);
+    }
+
+    return vertices;
 }
 
 
 void Skeleton::obtain_initial_radius(PointCloud* cloud)
 {
-	//get the lowest root point from the point cloud
-	vec3 pLowest(0, 0, FLT_MAX), pOther;
-	PointCloud::VertexProperty<vec3> points = cloud->get_vertex_property<vec3>("v:point");
-	for (auto v : cloud->vertices())
-	{
-		pOther = points[v];
-		if (pOther.z < pLowest.z)
-			pLowest = pOther;
-	}
-	RootPos_.x = pLowest.x;
-	RootPos_.y = pLowest.y;
-	RootPos_.z = pLowest.z;
+    // Find the lowest point, which defines the root position.
+    vec3 lowest(0, 0, FLT_MAX);
+    PointCloud::VertexProperty<vec3> points = cloud->get_vertex_property<vec3>("v:point");
+    for (auto v : cloud->vertices()) {
+        const vec3 position = points[v];
+        if (position.z < lowest.z)
+            lowest = position;
+    }
+    root_position_.x = lowest.x;
+    root_position_.y = lowest.y;
+    root_position_.z = lowest.z;
+
     if (!quiet_)
         std::cout << "the root vertex coordinate is:" << std::endl;
     if (!quiet_)
-        std::cout << RootPos_.x << " " << RootPos_.y << " " << RootPos_.z << "\n" << std::endl;
+        std::cout << root_position_.x << " " << root_position_.y << " " << root_position_.z << "\n" << std::endl;
 
-	//get the tree height and the bounding distance
-	for (auto v : cloud->vertices())
-	{
-		pOther = points[v];
-		if ((pOther.z - pLowest.z) > TreeHeight_)
-			TreeHeight_ = pOther.z - pLowest.z;
-		if (std::sqrt(pOther.distance2(pLowest)) > BoundingDistance_)
-			BoundingDistance_ = std::sqrt(pOther.distance2(pLowest));
-	}
+    // Compute the tree height and the largest distance from the root.
+    for (auto v : cloud->vertices()) {
+        const vec3 position = points[v];
+        if ((position.z - lowest.z) > tree_height_)
+            tree_height_ = position.z - lowest.z;
+        if (std::sqrt(position.distance2(lowest)) > bounding_distance_)
+            bounding_distance_ = std::sqrt(position.distance2(lowest));
+    }
 
-	//get all points that lie within 2% of the tree height
-	std::vector<vec3> trunkList;
-	double epsiony = 0.02;
-	for (auto v : cloud->vertices())
-	{
-		pOther = points[v];
-		if ((pOther.z - pLowest.z) <= epsiony * TreeHeight_)
-			trunkList.push_back(pOther);
-	}
+    // Collect all points that lie within 2% of the tree height.
+    std::vector<vec3> trunk_points;
+    const double z_band_ratio = 0.02;
+    for (auto v : cloud->vertices()) {
+        const vec3 position = points[v];
+        if ((position.z - lowest.z) <= z_band_ratio * tree_height_)
+            trunk_points.push_back(position);
+    }
 
-	//project the trunk points on the xy plane and get the bounding box
-	double minX = DBL_MAX;
-	double maxX = -DBL_MAX;
-	double minY = DBL_MAX;
-	double maxY = -DBL_MAX;
-	for (int nP = 0; nP < trunkList.size(); nP++)
-	{
-		if (minX > trunkList[nP].x)
-			minX = trunkList[nP].x;
-		if (maxX < trunkList[nP].x)
-			maxX = trunkList[nP].x;
-		if (minY > trunkList[nP].y)
-			minY = trunkList[nP].y;
-		if (maxY < trunkList[nP].y)
-			maxY = trunkList[nP].y;
-	}
+    // Project the trunk points onto the xy-plane and compute their bounding box.
+    double min_x = DBL_MAX;
+    double max_x = -DBL_MAX;
+    double min_y = DBL_MAX;
+    double max_y = -DBL_MAX;
+    for (std::size_t i = 0; i < trunk_points.size(); ++i) {
+        if (min_x > trunk_points[i].x)
+            min_x = trunk_points[i].x;
+        if (max_x < trunk_points[i].x)
+            max_x = trunk_points[i].x;
+        if (min_y > trunk_points[i].y)
+            min_y = trunk_points[i].y;
+        if (max_y < trunk_points[i].y)
+            max_y = trunk_points[i].y;
+    }
 
-	//assign the raw radius value and return
-    TrunkRadius_ = std::max((maxX - minX), (maxY - minY)) / 2.0;
+    // The initial radius is half the larger side of the bounding box.
+    trunk_radius_ = std::max((max_x - min_x), (max_y - min_y)) / 2.0;
     if (!quiet_)
         std::cout << "the initial radius is:" << std::endl;
     if (!quiet_)
-        std::cout << TrunkRadius_ << "\n" << std::endl;
-	return;
+        std::cout << trunk_radius_ << "\n" << std::endl;
 }
 
 
 void Skeleton::assign_points_to_edges()
 {
-	//check if the kd tree has been built
-	if (!KDtree_)
-	{
+    // The kd-tree is required to query the points near each branch.
+    if (!kd_tree_) {
         if (!quiet_)
             std::cout << "wrong in KD tree construction!" << std::endl;
-		return;
-	}
+        return;
+    }
 
-	//for each edge, find its corresponding points
-	SGraphEdgeDescriptor currentE;
+    // For each edge, collect the cloud points that lie inside its cylinder.
     std::pair<SGraphEdgeIterator, SGraphEdgeIterator> ep = edges(simplified_skeleton_);
-	for (SGraphEdgeIterator eIter = ep.first; eIter != ep.second; ++eIter)
-	{
-		//extract two end vertices of the current edge
-		currentE = *eIter;
-        simplified_skeleton_[currentE].vecPoints.clear();
-        double currentR = simplified_skeleton_[currentE].nRadius;
-		SGraphVertexDescriptor sourceV, targetV;
-        if (source(currentE, simplified_skeleton_) == simplified_skeleton_[target(currentE, simplified_skeleton_)].nParent)
-		{
-            sourceV = source(currentE, simplified_skeleton_);
-            targetV = target(currentE, simplified_skeleton_);
-		}
-		else
-		{
-            sourceV = target(currentE, simplified_skeleton_);
-            targetV = source(currentE, simplified_skeleton_);
-		}
-        Vector3D pSource(simplified_skeleton_[sourceV].cVert.x, simplified_skeleton_[sourceV].cVert.y, simplified_skeleton_[sourceV].cVert.z);
-        Vector3D pTarget(simplified_skeleton_[targetV].cVert.x, simplified_skeleton_[targetV].cVert.y, simplified_skeleton_[targetV].cVert.z);
-		//query neighbor points from the kd tree
-		KDtree_->queryLineIntersection(pSource, pTarget, 3.5 * currentR, true, true);
-		int neighbourSize = KDtree_->getNOfFoundNeighbours();
-		for (int i = 0; i < neighbourSize; i++)
-		{
-			//get the current neighbor point and check if it lies within the cylinder
-			int ptIndex = KDtree_->getNeighbourPositionIndex(i);
-			Vector3D pCurrent = Points_[ptIndex];
-			Vector3D cDirPoint = pCurrent - pSource;
-			Vector3D cDirCylinder = pTarget - pSource;
-			double nLengthPoint = cDirPoint.normalize();
-			double nLengthCylinder = cDirCylinder.normalize();
-			double cosAlpha = Vector3D::dotProduct(cDirCylinder, cDirPoint);
-			//if the angle is smaller than 90 and the projection is less than the axis length
-			if (cosAlpha >= 0 && nLengthPoint * cosAlpha <= nLengthCylinder)
-                simplified_skeleton_[currentE].vecPoints.push_back(ptIndex);
-		}
-	}
+    for (SGraphEdgeIterator iter = ep.first; iter != ep.second; ++iter) {
+        const SGraphEdgeDescriptor current_edge = *iter;
+        simplified_skeleton_[current_edge].vecPoints.clear();
+        const double current_radius = simplified_skeleton_[current_edge].nRadius;
 
-	return;
+        // Orient the edge from parent to child.
+        SGraphVertexDescriptor source_v, target_v;
+        if (source(current_edge, simplified_skeleton_) ==
+            simplified_skeleton_[target(current_edge, simplified_skeleton_)].nParent) {
+            source_v = source(current_edge, simplified_skeleton_);
+            target_v = target(current_edge, simplified_skeleton_);
+        }
+        else {
+            source_v = target(current_edge, simplified_skeleton_);
+            target_v = source(current_edge, simplified_skeleton_);
+        }
+
+        const Vector3D source_pos(simplified_skeleton_[source_v].cVert.x,
+                                  simplified_skeleton_[source_v].cVert.y,
+                                  simplified_skeleton_[source_v].cVert.z);
+        const Vector3D target_pos(simplified_skeleton_[target_v].cVert.x,
+                                  simplified_skeleton_[target_v].cVert.y,
+                                  simplified_skeleton_[target_v].cVert.z);
+
+        // Query a cylinder of radius 3.5 * current_radius around the edge.
+        kd_tree_->queryLineIntersection(source_pos, target_pos, 3.5 * current_radius, true, true);
+        const int neighbour_count = kd_tree_->getNOfFoundNeighbours();
+
+        for (int i = 0; i < neighbour_count; ++i) {
+            const int point_index = kd_tree_->getNeighbourPositionIndex(i);
+            const Vector3D point = cloud_points_[point_index];
+
+            Vector3D point_direction = point - source_pos;
+            Vector3D cylinder_direction = target_pos - source_pos;
+            const double point_length = point_direction.normalize();
+            const double cylinder_length = cylinder_direction.normalize();
+            const double cos_alpha = Vector3D::dotProduct(cylinder_direction, point_direction);
+
+            // Keep the point if it projects onto the segment (angle < 90
+            // degrees and projection shorter than the cylinder axis).
+            if (cos_alpha >= 0 && point_length * cos_alpha <= cylinder_length)
+                simplified_skeleton_[current_edge].vecPoints.push_back(point_index);
+        }
+    }
 }
 
 
 void Skeleton::fit_trunk()
 {
-	//find the trunk edge
-	SGraphEdgeDescriptor trunkE;
-    std::pair<SGraphOutEdgeIterator, SGraphOutEdgeIterator> listAdj = out_edges(RootV_, simplified_skeleton_);
-	for (SGraphOutEdgeIterator eIter = listAdj.first; eIter != listAdj.second; ++eIter)
-	{
-		trunkE = *eIter;
-		break;
-	}
+    // The trunk is the first edge incident to the root.
+    SGraphEdgeDescriptor trunk_edge;
+    std::pair<SGraphOutEdgeIterator, SGraphOutEdgeIterator> incident =
+        out_edges(root_vertex_, simplified_skeleton_);
+    for (SGraphOutEdgeIterator iter = incident.first; iter != incident.second; ++iter) {
+        trunk_edge = *iter;
+        break;
+    }
 
-	//if the points attached are not enough, then don't conduct fitting
-    std::size_t pCount = simplified_skeleton_[trunkE].vecPoints.size();
-	if (pCount <= 20)
-	{
+    // Fitting is skipped if too few points are attached to the trunk.
+    const std::size_t point_count = simplified_skeleton_[trunk_edge].vecPoints.size();
+    if (point_count <= 20) {
         if (!quiet_)
             std::cout << "the least squares fails because of not enough points!" << std::endl;
-		return;
-	}
+        return;
+    }
 
-	//construct the initial cylinder
-	SGraphVertexDescriptor sourceV, targetV;
-    if (source(trunkE, simplified_skeleton_) == simplified_skeleton_[target(trunkE, simplified_skeleton_)].nParent)
-	{
-        sourceV = source(trunkE, simplified_skeleton_);
-        targetV = target(trunkE, simplified_skeleton_);
-	}
-	else
-	{
-        sourceV = target(trunkE, simplified_skeleton_);
-        targetV = source(trunkE, simplified_skeleton_);
-	}
-    //Vector3D pSource(simplified_skeleton_[sourceV].cVert.x, simplified_skeleton_[sourceV].cVert.y, simplified_skeleton_[sourceV].cVert.z);
-    //Vector3D pTarget(simplified_skeleton_[targetV].cVert.x, simplified_skeleton_[targetV].cVert.y, simplified_skeleton_[targetV].cVert.z);
-    //Cylinder currentC = Cylinder(pSource, pTarget, simplified_skeleton_[trunkE].nRadius);
+    // Orient the trunk edge from parent to child.
+    SGraphVertexDescriptor source_v, target_v;
+    if (source(trunk_edge, simplified_skeleton_) ==
+        simplified_skeleton_[target(trunk_edge, simplified_skeleton_)].nParent) {
+        source_v = source(trunk_edge, simplified_skeleton_);
+        target_v = target(trunk_edge, simplified_skeleton_);
+    }
+    else {
+        source_v = target(trunk_edge, simplified_skeleton_);
+        target_v = source(trunk_edge, simplified_skeleton_);
+    }
 
-	//initialize the mean, the point cloud matrix
-	Vector3D pTop(0.0, 0.0, -FLT_MAX);
-	Vector3D pBottom(0.0, 0.0, FLT_MAX);
+    // Collect the attached points and compute their principal axes.
+    Vector3D top_point(0.0, 0.0, -FLT_MAX);
+    Vector3D bottom_point(0.0, 0.0, FLT_MAX);
 
-	PrincipalAxes<3, double> pca;
-	pca.begin();
-	//extract the corresponding point cloud
-	std::vector< std::vector<double> > ptlist;
-	for (int np = 0; np < pCount; np++)
-	{
-        int npIndex = simplified_skeleton_[trunkE].vecPoints.at(np);
-		const Vector3D& pt = Points_[npIndex];
-        pca.add_point(dvec3(pt.x, pt.y, pt.z));
+    PrincipalAxes<3, double> pca;
+    pca.begin();
 
-		std::vector<double> ptemp;
-		ptemp.push_back(pt.x);
-		ptemp.push_back(pt.y);
-		ptemp.push_back(pt.z);
-		ptemp.push_back(1.0); //weights are set to 1
-		ptlist.push_back(ptemp);
-		if (pt.z < pBottom.z)
-			pBottom = pt;
-		if (pt.z > pTop.z)
-			pTop = pt;
-	}
+    std::vector<std::vector<double> > point_list;
+    for (std::size_t np = 0; np < point_count; ++np) {
+        const int point_index = simplified_skeleton_[trunk_edge].vecPoints.at(np);
+        const Vector3D& point = cloud_points_[point_index];
+        pca.add_point(dvec3(point.x, point.y, point.z));
+
+        // Each entry is [x, y, z, weight]; the initial weight is 1.
+        std::vector<double> entry;
+        entry.push_back(point.x);
+        entry.push_back(point.y);
+        entry.push_back(point.z);
+        entry.push_back(1.0);
+        point_list.push_back(entry);
+
+        if (point.z < bottom_point.z)
+            bottom_point = point;
+        if (point.z > top_point.z)
+            top_point = point;
+    }
     pca.end();
 
-	//initialize the cylinder with the positions computed from points
-	const auto& center = pca.center();
-	Vector3D pMean(center.x, center.y, center.z); //get the mean point
-	const auto& ev = pca.axis(0);   //the largest eigen vector
-	Vector3D cDir(ev.x, ev.y, ev.z);
-	if (cDir.z < 0)
-		cDir = -cDir;
-	Vector3D cDirTop = pTop - pMean;
-	Vector3D cDirBottom = pBottom - pMean;
-	float nLengthTop = cDirTop.normalize();
-	float nLengthBottom = cDirBottom.normalize();
-	double cosineTop = Vector3D::dotProduct(cDir, cDirTop);
-	double cosineBottom = Vector3D::dotProduct(cDir, cDirBottom);
-	Vector3D pSource = pMean + nLengthBottom * cosineBottom * cDir;
-	Vector3D pTarget = pMean + nLengthTop * cosineTop * cDir;
-	Cylinder currentC = Cylinder(pSource, pTarget, simplified_skeleton_[trunkE].nRadius);
+    // Build an initial cylinder from the principal axis and the extreme
+    // points along it.
+    const auto& center = pca.center();
+    const Vector3D mean_point(center.x, center.y, center.z);
+    const auto& eigen_vector = pca.axis(0); // largest eigenvector
+    Vector3D direction(eigen_vector.x, eigen_vector.y, eigen_vector.z);
+    if (direction.z < 0)
+        direction = -direction;
 
-	//non linear leastsquares adjustment
-	if (currentC.LeastSquaresFit(ptlist.begin(), ptlist.end())) 
-	{
-		Vector3D pSourceAdjust = currentC.GetAxisPosition1();
-		Vector3D pTargetAdjust = currentC.GetAxisPosition2();
-		double radiusAdjust = currentC.GetRadius();
+    Vector3D top_direction = top_point - mean_point;
+    Vector3D bottom_direction = bottom_point - mean_point;
+    const float top_length = top_direction.normalize();
+    const float bottom_length = bottom_direction.normalize();
+    const double cosine_top = Vector3D::dotProduct(direction, top_direction);
+    const double cosine_bottom = Vector3D::dotProduct(direction, bottom_direction);
 
-		//prepare for the weighted non linear least squares
-		currentC.SetAxisPosition1(pSourceAdjust);
-		currentC.SetAxisPosition2(pTargetAdjust);
-		currentC.SetRadius(radiusAdjust);
-		double maxDis = -DBL_MAX;
-		std::vector<double> disList;
-		for (int np = 0; np < pCount; np++)
-		{
-			Vector3D pt(ptlist[np][0], ptlist[np][1], ptlist[np][2]);
-			//Compute the distance from current pt to the line formed by source and target vertex
-			double dis = (Vector3D::crossProduct(pt - pSourceAdjust, pt - pTargetAdjust)).normalize()
-				         / ((pSourceAdjust - pTargetAdjust).normalize());
-			//Substract the distance with the radius
-			dis = abs(dis - radiusAdjust);
-			if (dis > maxDis) maxDis = dis;
-			disList.push_back(dis);
-		}
-		
-		//update the weights
-		for (int np = 0; np < pCount; np++)
-			ptlist[np][3] = 1.0 - disList[np] / maxDis;
-		
-		//conduct the second round of weighted least squares
-		if (currentC.LeastSquaresFit(ptlist.begin(), ptlist.end()))
-		{
-            if (!quiet_)
-                std::cout << "successfully conduct the non linear least squares!" << std::endl;
-			pSourceAdjust = currentC.GetAxisPosition1();
-			pTargetAdjust = currentC.GetAxisPosition2();
-			radiusAdjust = currentC.GetRadius();
-		}
+    Vector3D source_pos = mean_point + bottom_length * cosine_bottom * direction;
+    Vector3D target_pos = mean_point + top_length * cosine_top * direction;
+    Cylinder cylinder(source_pos, target_pos, simplified_skeleton_[trunk_edge].nRadius);
 
-		// truncate the new cylinder to the points
-		Vector3D axis = pTargetAdjust - pSourceAdjust;
-		Vector3D cDirSource = pSource - pSourceAdjust;
-		Vector3D cDirTarget = pTarget - pSourceAdjust;
-		axis.normalize();
-		float nLengthSource = cDirSource.normalize();
-		float nLengthTarget = cDirTarget.normalize();
-		double alphaSource = Vector3D::dotProduct(axis, cDirSource);
-		double alphaTarget = Vector3D::dotProduct(axis, cDirTarget);
-		Vector3D pSourceNew = pSourceAdjust + nLengthSource * alphaSource*axis;
-		Vector3D pTargetNew = pSourceAdjust + nLengthTarget * alphaTarget*axis;
-
-        simplified_skeleton_[sourceV].cVert = vec3(pSourceNew.x, pSourceNew.y, pSourceNew.z);
-        simplified_skeleton_[targetV].cVert = vec3(pTargetNew.x, pTargetNew.y, pTargetNew.z);
-        simplified_skeleton_[trunkE].nRadius = radiusAdjust;
-		TrunkRadius_ = radiusAdjust;
-		return;
-	}
-	else
-	{
+    // First (unweighted) non-linear least-squares fit.
+    if (!cylinder.LeastSquaresFit(point_list.begin(), point_list.end())) {
         if (!quiet_)
             std::cout << "the non linear least squares is unsuccessful!" << std::endl;
-		return;
-	}
+        return;
+    }
+
+    Vector3D adjusted_source = cylinder.GetAxisPosition1();
+    Vector3D adjusted_target = cylinder.GetAxisPosition2();
+    double adjusted_radius = cylinder.GetRadius();
+
+    // Prepare the weighted fit: points close to the cylinder surface get a
+    // higher weight than outliers.
+    cylinder.SetAxisPosition1(adjusted_source);
+    cylinder.SetAxisPosition2(adjusted_target);
+    cylinder.SetRadius(adjusted_radius);
+
+    double max_distance = -DBL_MAX;
+    std::vector<double> distances;
+    for (std::size_t np = 0; np < point_count; ++np) {
+        const Vector3D point(point_list[np][0], point_list[np][1], point_list[np][2]);
+
+        // Distance from the point to the line through source and target.
+        double distance = (Vector3D::crossProduct(point - adjusted_source, point - adjusted_target)).normalize() /
+                          ((adjusted_source - adjusted_target).normalize());
+
+        // Keep the original `abs` call for identical results.
+        distance = abs(distance - adjusted_radius);
+        if (distance > max_distance)
+            max_distance = distance;
+        distances.push_back(distance);
+    }
+
+    // Update the weights: a point on the cylinder gets weight 1, the farthest
+    // point gets weight 0.
+    for (std::size_t np = 0; np < point_count; ++np)
+        point_list[np][3] = 1.0 - distances[np] / max_distance;
+
+    // Second (weighted) non-linear least-squares fit.
+    if (cylinder.LeastSquaresFit(point_list.begin(), point_list.end())) {
+        if (!quiet_)
+            std::cout << "successfully conduct the non linear least squares!" << std::endl;
+        adjusted_source = cylinder.GetAxisPosition1();
+        adjusted_target = cylinder.GetAxisPosition2();
+        adjusted_radius = cylinder.GetRadius();
+    }
+
+    // Truncate the fitted cylinder to the extent of the original points.
+    Vector3D axis = adjusted_target - adjusted_source;
+    Vector3D source_direction = source_pos - adjusted_source;
+    Vector3D target_direction = target_pos - adjusted_source;
+    axis.normalize();
+    const float source_length = source_direction.normalize();
+    const float target_length = target_direction.normalize();
+    const double alpha_source = Vector3D::dotProduct(axis, source_direction);
+    const double alpha_target = Vector3D::dotProduct(axis, target_direction);
+
+    const Vector3D new_source = adjusted_source + source_length * alpha_source * axis;
+    const Vector3D new_target = adjusted_source + target_length * alpha_target * axis;
+
+    simplified_skeleton_[source_v].cVert = vec3(new_source.x, new_source.y, new_source.z);
+    simplified_skeleton_[target_v].cVert = vec3(new_target.x, new_target.y, new_target.z);
+    simplified_skeleton_[trunk_edge].nRadius = adjusted_radius;
+    trunk_radius_ = adjusted_radius;
 }
 
 
 std::vector<SGraphVertexDescriptor> Skeleton::find_end_vertices()
 {
-	std::vector<SGraphVertexDescriptor> endVertices;
-	// retrieve all leaf vertices at the end of the tree graph
-    std::pair<SGraphVertexIterator, SGraphVertexIterator> vp = vertices(simplified_skeleton_);
-	for (SGraphVertexIterator cIter = vp.first; cIter != vp.second; ++cIter)
-	{
-        if (out_degree(*cIter, simplified_skeleton_) == 1)
-		{
-            if (*cIter != simplified_skeleton_[*cIter].nParent)
-				endVertices.push_back(*cIter);
-		}
-	}
+    std::vector<SGraphVertexDescriptor> end_vertices;
 
-	return endVertices;
+    // An end vertex has degree 1 and is not the root.
+    std::pair<SGraphVertexIterator, SGraphVertexIterator> vp = vertices(simplified_skeleton_);
+    for (SGraphVertexIterator iter = vp.first; iter != vp.second; ++iter) {
+        if (out_degree(*iter, simplified_skeleton_) == 1) {
+            if (*iter != simplified_skeleton_[*iter].nParent)
+                end_vertices.push_back(*iter);
+        }
+    }
+
+    return end_vertices;
 }
 
 
 void Skeleton::generate_leaves(SGraphVertexDescriptor i_LeafVertex, double leafsize_Factor)
 {
-	//generate a random density number
-    int density = ceil(random_float() * 10);
-    double radius = 0.2 / log((float)num_edges(simplified_skeleton_));
-	//get the position of the current leaf vertex and its parent
-    vec3 pCurrent = simplified_skeleton_[i_LeafVertex].cVert;
-    SGraphVertexDescriptor i_LeafParent = simplified_skeleton_[i_LeafVertex].nParent;
-    vec3 pParent = simplified_skeleton_[i_LeafParent].cVert;
-	//get the end position where the leaf should grow
-    vec3 pEnd = pCurrent - (random_float() / 2.0) * ((pCurrent - pParent).normalize());
+    // IMPORTANT: the order of the random_float() calls below defines the
+    // generated leaf pattern. Do not reorder them.
 
-	//generate i-th random leaf
-	for (int i = 0; i < density; ++i)
-	{
-		//generate a random leaf position
-        vec3 dirLeaf((random_float() - 0.5) / 0.5, (random_float() - 0.5) / 0.5, (random_float() - 0.5) / 0.5);
-		dirLeaf = dirLeaf.normalize();
-        double l = random_float() * radius;
-		vec3 pLeaf = pEnd + dirLeaf * l;
-		//generate normal and color vector
-		vec3 dirParent2Leaf = (pLeaf - pParent).normalize();
-		vec3 normal = (cross(dirParent2Leaf, dirLeaf)).normalize();
-		//generate a new leaf
-		Leaf newleaf;
-		newleaf.cPos = pLeaf;
-		newleaf.cDir = dirLeaf;
-		//generate a random normal vector direction
-        vec3 delta((random_float() - 0.5) / 0.5, (random_float() - 0.5) / 0.5, (random_float() - 0.5) / 0.5);
-        newleaf.cNormal = (normal + random_float()*delta*0.5).normalize();
-		newleaf.pSource = i_LeafVertex;
-		newleaf.nLength = BoundingDistance_ * leafsize_Factor;
-		newleaf.nRad = newleaf.nLength / 5;
-		VecLeaves_.push_back(newleaf);
-	}
+    // Random number of leaves in [1, 10].
+    const int density = static_cast<int>(ceil(random_float() * 10));
+    const double radius = 0.2 / log(static_cast<float>(num_edges(simplified_skeleton_)));
 
-	return;
+    // Position of the current end vertex and its parent.
+    const vec3 current_pos = simplified_skeleton_[i_LeafVertex].cVert;
+    const SGraphVertexDescriptor parent_vertex = simplified_skeleton_[i_LeafVertex].nParent;
+    const vec3 parent_pos = simplified_skeleton_[parent_vertex].cVert;
+
+    // Grow the leaves slightly beyond the end vertex.
+    const vec3 end_pos = current_pos - (random_float() / 2.0) * ((current_pos - parent_pos).normalize());
+
+    for (int i = 0; i < density; ++i) {
+        // Random leaf direction.
+        vec3 leaf_direction((random_float() - 0.5) / 0.5,
+                            (random_float() - 0.5) / 0.5,
+                            (random_float() - 0.5) / 0.5);
+        leaf_direction = leaf_direction.normalize();
+
+        const double distance = random_float() * radius;
+        const vec3 leaf_pos = end_pos + leaf_direction * distance;
+
+        // Leaf normal: perpendicular to the growth direction.
+        const vec3 parent_to_leaf = (leaf_pos - parent_pos).normalize();
+        const vec3 normal = (cross(parent_to_leaf, leaf_direction)).normalize();
+
+        Leaf leaf;
+        leaf.cPos = leaf_pos;
+        leaf.cDir = leaf_direction;
+
+        // Randomly perturb the normal a little.
+        const vec3 delta((random_float() - 0.5) / 0.5,
+                         (random_float() - 0.5) / 0.5,
+                         (random_float() - 0.5) / 0.5);
+        leaf.cNormal = (normal + random_float() * delta * 0.5).normalize();
+
+        leaf.pSource = i_LeafVertex;
+        leaf.nLength = bounding_distance_ * leafsize_Factor;
+        leaf.nRad = leaf.nLength / 5;
+        generated_leaves_.push_back(leaf);
+    }
 }
 
 
-void Skeleton::get_graph_for_smooth(std::vector<Path> &pathList)
+void Skeleton::get_graph_for_smooth(std::vector<Path>& pathList)
 {
-	pathList.clear();
-	Path currentPath;
-	int cursor = 0;
-	//insert the root vertex to the current path
-	currentPath.push_back(RootV_);
-	pathList.push_back(currentPath);
-	//retrieve the path list
-	while (cursor < pathList.size())
-	{
-		currentPath = pathList[cursor];
-		SGraphVertexDescriptor endV = currentPath.back();
-		// if the current path has reached the leaf
-        if ((out_degree(endV, simplified_skeleton_) == 1) && (endV != simplified_skeleton_[endV].nParent))
-			cursor++;
-		else
-		{
-			//find the fatest child vertex
-			double maxR = -1;
-			int isUsed = -1;
-			SGraphVertexDescriptor fatestChild;
-			std::vector<SGraphVertexDescriptor> notFastestChildren;
-            std::pair<SGraphAdjacencyIterator, SGraphAdjacencyIterator> adjacencies = adjacent_vertices(endV, simplified_skeleton_);
-			for (SGraphAdjacencyIterator cIter = adjacencies.first; cIter != adjacencies.second; ++cIter)
-			{
-                if (*cIter != simplified_skeleton_[endV].nParent)
-				{
-                    SGraphEdgeDescriptor currentE = edge(endV, *cIter, simplified_skeleton_).first;
-                    double radius = simplified_skeleton_[currentE].nRadius;
-					if (maxR < radius)
-					{
-						maxR = radius;
-						if (isUsed > -1)
-							notFastestChildren.push_back(fatestChild);
-						else
-							isUsed = 0;
-						fatestChild = *cIter;
-					}
-					else
-						notFastestChildren.push_back(*cIter);
-				}
-			}
-			// organize children vertices into a new path
-			for (int nChild = 0; nChild < notFastestChildren.size(); ++nChild)
-			{
-				Path newPath;
-				newPath.push_back(endV);
-				newPath.push_back(notFastestChildren[nChild]);
-				pathList.push_back(newPath);
-			}
-			//put the fatest children into the path list
-			pathList[cursor].push_back(fatestChild);
-		}
-	}
-	
-	return;
+    pathList.clear();
+
+    // Start with a path containing only the root vertex.
+    Path current_path;
+    current_path.push_back(root_vertex_);
+    pathList.push_back(current_path);
+
+    // Grow the paths one by one. For each path, follow the thickest child and
+    // start a new path for every other child.
+    std::size_t cursor = 0;
+    while (cursor < pathList.size()) {
+        current_path = pathList[cursor];
+        const SGraphVertexDescriptor end_vertex = current_path.back();
+
+        // A path is complete when it reaches a leaf.
+        if ((out_degree(end_vertex, simplified_skeleton_) == 1) &&
+            (end_vertex != simplified_skeleton_[end_vertex].nParent)) {
+            ++cursor;
+            continue;
+        }
+
+        // Find the thickest child; remember all other children.
+        double max_radius = -1;
+        bool found_first = false;
+        SGraphVertexDescriptor fattest_child;
+        std::vector<SGraphVertexDescriptor> other_children;
+
+        std::pair<SGraphAdjacencyIterator, SGraphAdjacencyIterator> adjacent =
+            adjacent_vertices(end_vertex, simplified_skeleton_);
+        for (SGraphAdjacencyIterator iter = adjacent.first; iter != adjacent.second; ++iter) {
+            if (*iter == simplified_skeleton_[end_vertex].nParent)
+                continue; // Skip the parent.
+
+            const SGraphEdgeDescriptor current_edge = edge(end_vertex, *iter, simplified_skeleton_).first;
+            const double radius = simplified_skeleton_[current_edge].nRadius;
+
+            if (max_radius < radius) {
+                max_radius = radius;
+                // The previous thickest child (if any) becomes a new path.
+                if (found_first)
+                    other_children.push_back(fattest_child);
+                else
+                    found_first = true;
+                fattest_child = *iter;
+            }
+            else {
+                other_children.push_back(*iter);
+            }
+        }
+
+        // The non-thickest children each start a new path at this vertex.
+        for (std::size_t i = 0; i < other_children.size(); ++i) {
+            Path new_path;
+            new_path.push_back(end_vertex);
+            new_path.push_back(other_children[i]);
+            pathList.push_back(new_path);
+        }
+
+        // Continue the current path through the thickest child.
+        pathList[cursor].push_back(fattest_child);
+    }
 }
 
 
-bool Skeleton::reconstruct_branches(const PointCloud* cloud, SurfaceMesh* mesh) {
+bool Skeleton::reconstruct_branches(const PointCloud* cloud, SurfaceMesh* mesh)
+{
     if (!cloud) {
         std::cout << "point cloud does not exist" << std::endl;
         return false;
     }
 
+    // 1. Build the Delaunay graph.
     if (!build_delaunay(cloud)) {
         std::cerr << "failed Delaunay Triangulation" << std::endl;
         return false;
     }
 
-    //extract the minimum spanning tree
+    // 2. Extract the minimum spanning tree.
     if (!extract_mst()) {
         std::cerr << "failed extracting MST" << std::endl;
         return false;
     }
 
-    //simplify the tree skeleton
+    // 3. Simplify the tree skeleton.
     if (!simplify_skeleton()) {
         std::cerr << "failed skeleton simplification" << std::endl;
         return false;
     }
 
-    //generate branches
+    // 4. Estimate the branch radii.
     if (!compute_branch_radius()) {
         std::cerr << "failed computing branch radius" << std::endl;
         return false;
     }
 
-    //smooth branches
+    // 5. Smooth the skeleton.
     if (!smooth_skeleton()) {
         std::cerr << "failed smoothing branches" << std::endl;
         return false;
     }
 
-    //extract surface model
+    // 6. Extract the final surface model.
     if (!extract_branch_surfaces(mesh)) {
         std::cerr << "failed extracting branches" << std::endl;
         return false;
@@ -1281,95 +1343,108 @@ bool Skeleton::reconstruct_branches(const PointCloud* cloud, SurfaceMesh* mesh) 
 }
 
 
-std::vector<Skeleton::Branch> Skeleton::get_branches_parameters() const {
-    std::vector<Skeleton::Branch> branches;
+std::vector<Skeleton::Branch> Skeleton::get_branches_parameters() const
+{
+    std::vector<Branch> branches;
 
+    // `visited` is a traversal helper. It is mutated here even though the
+    // method is logically const, hence the cast.
     Graph& graph = *(const_cast<Graph*>(&smoothed_skeleton_));
 
     if (boost::num_edges(smoothed_skeleton_) == 0)
         return branches;
 
-    //-----------------------------------------------------------------------
-    //  traverse all the vertices of a graph
-    //-----------------------------------------------------------------------
+    // Reset the traversal flags.
     std::pair<SGraphVertexIterator, SGraphVertexIterator> vi = boost::vertices(graph);
-    for (SGraphVertexIterator vit = vi.first; vit != vi.second; ++vit) {
-        SGraphVertexDescriptor cur_vd = *vit;
-        SGraphVertexProp& vp = graph[cur_vd];
-        vp.visited = false;
+    for (SGraphVertexIterator iter = vi.first; iter != vi.second; ++iter) {
+        SGraphVertexProp& vertex_prop = graph[*iter];
+        vertex_prop.visited = false;
     }
 
-    for (SGraphVertexIterator vit = vi.first; vit != vi.second; ++vit) {
-         SGraphVertexDescriptor cur_vd = *vit;
-         SGraphVertexProp& vp = graph[cur_vd];
-		 auto deg = boost::degree(cur_vd, graph);
-         if (vp.visited)
-             continue;
-         if (deg != 1)
-             continue;
+    // Every unvisited end vertex starts a new branch. Follow the chain of
+    // unvisited neighbors until the other end of the branch is reached.
+    for (SGraphVertexIterator iter = vi.first; iter != vi.second; ++iter) {
+        SGraphVertexDescriptor current_vertex = *iter;
+        SGraphVertexProp& vertex_prop = graph[current_vertex];
 
-         Branch branch;
-         vp.visited = true;
+        const auto degree = boost::degree(current_vertex, graph);
+        if (vertex_prop.visited)
+            continue;
+        if (degree != 1)
+            continue;
 
-         if (branch.points.empty() || easy3d::distance(branch.points.back(), vp.cVert) >= epsilon<float>()) {
-             branch.points.push_back(vp.cVert);
-             branch.radii.push_back(vp.radius);
-         }
+        Branch branch;
+        vertex_prop.visited = true;
 
-         bool reached_end = false;
-         do {
-             std::pair<SGraphAdjacencyIterator, SGraphAdjacencyIterator> adj_v_iter = boost::adjacent_vertices(cur_vd, smoothed_skeleton_);
-             for (SGraphAdjacencyIterator ait = adj_v_iter.first; ait != adj_v_iter.second; ++ait) {
-                 SGraphVertexDescriptor next_vd = *ait;
+        if (branch.points.empty() ||
+            easy3d::distance(branch.points.back(), vertex_prop.cVert) >= epsilon<float>()) {
+            branch.points.push_back(vertex_prop.cVert);
+            branch.radii.push_back(vertex_prop.radius);
+        }
 
-                 SGraphVertexProp& next_vp = graph[next_vd];
-                 if (!next_vp.visited) {
+        bool reached_end = false;
+        do {
+            std::pair<SGraphAdjacencyIterator, SGraphAdjacencyIterator> adjacent =
+                boost::adjacent_vertices(current_vertex, smoothed_skeleton_);
+            for (SGraphAdjacencyIterator neighbor = adjacent.first; neighbor != adjacent.second; ++neighbor) {
+                const SGraphVertexDescriptor next_vertex = *neighbor;
+                SGraphVertexProp& next_prop = graph[next_vertex];
 
-                     if (branch.points.empty() || easy3d::distance(branch.points.back(), next_vp.cVert) >= epsilon<float>()) {
-                         branch.points.push_back(next_vp.cVert);
-                         branch.radii.push_back(next_vp.radius);
-                     }
+                if (next_prop.visited)
+                    continue;
 
-                     cur_vd = next_vd;
-                     next_vp.visited = true;
+                if (branch.points.empty() ||
+                    easy3d::distance(branch.points.back(), next_prop.cVert) >= epsilon<float>()) {
+                    branch.points.push_back(next_prop.cVert);
+                    branch.radii.push_back(next_prop.radius);
+                }
 
-                     if (boost::degree(cur_vd, graph) == 1) {
-                         reached_end = true;
-                         break;
-                     }
-                 }
-             }
-         } while (!reached_end);
+                current_vertex = next_vertex;
+                next_prop.visited = true;
 
-         branches.push_back(branch);
+                if (boost::degree(current_vertex, graph) == 1) {
+                    reached_end = true;
+                    break;
+                }
+            }
+        } while (!reached_end);
+
+        branches.push_back(branch);
     }
 
     return branches;
 }
 
-void Skeleton::add_generalized_cylinder_to_model(SurfaceMesh *mesh, const Branch& branch, int slices)
+
+// Tessellate one branch as a generalized cylinder: a sequence of circular
+// cross-sections connected by quads (two triangles each).
+void Skeleton::add_generalized_cylinder_to_model(SurfaceMesh* mesh, const Branch& branch, int slices)
 {
-    const std::vector<double> &radius = branch.radii;
-    const std::vector<vec3> &points = branch.points;
+    const std::vector<double>& radius = branch.radii;
+    const std::vector<vec3>& points = branch.points;
 
     if (points.size() < 2) {
-        //std::cerr << "two few points to represent a generalized cylinder" << std::endl;
+        // Too few points to represent a generalized cylinder.
         return;
     }
 
-    typedef  std::vector<SurfaceMesh::Vertex> CrossSection;
-    std::vector< CrossSection > crosssections;
+    typedef std::vector<SurfaceMesh::Vertex> CrossSection;
+    std::vector<CrossSection> crosssections;
     vec3 perp;
-    for (std::size_t np = 0; np < points.size() - 1; np++)
-    {
-        vec3 s = points[np];
-        vec3 t = points[np + 1];
+
+    // Create one cross-section for every point except the last one.
+    for (std::size_t np = 0; np < points.size() - 1; ++np) {
+        const vec3 s = points[np];
+        const vec3 t = points[np + 1];
         if (has_nan(s) || has_nan(t))
             std::cerr << "file: " << __FILE__ << "\t" << "line: " << __LINE__ << "\n"
                       << "\ts: " << s << ";  t: " << t << std::endl;
-        double r = radius[np];
+        const double r = radius[np];
 
-        //find a vector perpendicular to the direction
+        // Find a vector perpendicular to the branch direction. For the first
+        // section any perpendicular works; for the following ones the previous
+        // perpendicular is projected onto the new plane, which keeps the
+        // cross-sections aligned and avoids twisting.
         const vec3 offset = t - s;
         const vec3 axis = normalize(offset);
         if (np == 0) {
@@ -1394,59 +1469,57 @@ void Skeleton::add_generalized_cylinder_to_model(SurfaceMesh *mesh, const Branch
 
         const vec3 p = s + perp * r;
         const double angle_interval = 2.0 * M_PI / slices;
-        //find the points for all slices
-        CrossSection cs;
-        for (int sli = 0; sli < slices; ++sli) {
-            double angle = sli * angle_interval;
+
+        // Create the vertices of this circular cross-section.
+        CrossSection cross_section;
+        for (int slice = 0; slice < slices; ++slice) {
+            const double angle = slice * angle_interval;
             const vec3 a = s + mat4::rotation(axis, static_cast<float>(angle)) * (p - s);
             SurfaceMesh::Vertex v = mesh->add_vertex(a);
-            cs.push_back(v);
+            cross_section.push_back(v);
         }
-        crosssections.push_back(cs);
+        crosssections.push_back(cross_section);
     }
-
-#if 0
-    // the last vertex
-    const vec3& t = points.back();
-    SurfaceMesh::Vertex v = mesh->add_vertex(t);
-    CrossSection cs;
-    for (int sli = 0; sli < slices; ++sli)
-        cs.push_back(v);
-    crosssections.push_back(cs);
-#endif
 
     if (crosssections.size() < 2)
         return;
 
+    // Stitch consecutive cross-sections together with a quad strip.
     for (std::size_t nx = 0; nx < crosssections.size() - 1; ++nx) {
-        const CrossSection& cs_curr = crosssections[nx];
-        const CrossSection& cs_next = crosssections[nx+1];
-        for (std::size_t ny = 0; ny < cs_curr.size(); ++ny) {
-            mesh->add_triangle(cs_curr[ny], cs_curr[(ny+1) % cs_curr.size()], cs_next[ny]);
-            mesh->add_triangle(cs_next[ny], cs_curr[(ny+1) % cs_curr.size()], cs_next[(ny+1) % cs_curr.size()]);
+        const CrossSection& current = crosssections[nx];
+        const CrossSection& next = crosssections[nx + 1];
+        for (std::size_t ny = 0; ny < current.size(); ++ny) {
+            mesh->add_triangle(current[ny], current[(ny + 1) % current.size()], next[ny]);
+            mesh->add_triangle(next[ny], current[(ny + 1) % current.size()],
+                               next[(ny + 1) % next.size()]);
         }
     }
 }
 
 
-bool Skeleton::reconstruct_leaves(SurfaceMesh *mesh) {
+bool Skeleton::reconstruct_leaves(SurfaceMesh* mesh)
+{
     if (!add_leaves())
         return false;
 
-    if (VecLeaves_.empty())
+    if (generated_leaves_.empty())
         return false;
 
-    for (std::size_t i = 0; i < VecLeaves_.size(); i++) {
-        const Leaf& iLeaf = VecLeaves_[i];
-        //compute the center and major axis, minor axis of the leaf quad
-        vec3 pCenter((iLeaf.cPos + (0.5 * iLeaf.cDir * iLeaf.nRad)));
-        vec3 dirMajor(0.5 * iLeaf.cDir * iLeaf.nLength);
-        vec3 dirMinor(0.5 * cross(iLeaf.cDir, iLeaf.cNormal)*iLeaf.nRad);
-        //compute the corner coordinates
-        const vec3 a = pCenter - dirMajor - dirMinor;
-        const vec3 b = pCenter + dirMajor - dirMinor;
-        const vec3 c = pCenter + dirMajor + dirMinor;
-        const vec3 d = pCenter - dirMajor + dirMinor;
+    // Each leaf is drawn as a quad (two triangles) centered at its position.
+    for (std::size_t i = 0; i < generated_leaves_.size(); ++i) {
+        const Leaf& leaf = generated_leaves_[i];
+
+        // Compute the center and the major/minor axes of the leaf quad.
+        const vec3 center(leaf.cPos + (0.5 * leaf.cDir * leaf.nRad));
+        const vec3 major(0.5 * leaf.cDir * leaf.nLength);
+        const vec3 minor(0.5 * cross(leaf.cDir, leaf.cNormal) * leaf.nRad);
+
+        // Compute the four corners.
+        const vec3 a = center - major - minor;
+        const vec3 b = center + major - minor;
+        const vec3 c = center + major + minor;
+        const vec3 d = center - major + minor;
+
         SurfaceMesh::Vertex va = mesh->add_vertex(a);
         SurfaceMesh::Vertex vb = mesh->add_vertex(b);
         SurfaceMesh::Vertex vc = mesh->add_vertex(c);
@@ -1465,11 +1538,13 @@ bool Skeleton::extract_branch_surfaces(SurfaceMesh* result)
     if (branches.empty())
         return false;
 
+    // The number of vertices around each branch cross-section.
     static const int slices = 10;
     for (const auto& branch : branches)
         add_generalized_cylinder_to_model(result, branch, slices);
 
-    // remove isolated vertices
+    // Remove isolated vertices (left behind when a branch was skipped).
+    // Note: deleting while iterating is intentional and preserved.
     for (auto v : result->vertices()) {
         if (result->is_isolated(v))
             result->delete_vertex(v);

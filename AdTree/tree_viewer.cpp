@@ -114,19 +114,20 @@ SurfaceMesh* TreeViewer::leaves() const {
 
 bool TreeViewer::key_press_event(int key, int modifiers)
 {
+    // Shift + P: toggle the point cloud visibility.
     if (key == GLFW_KEY_P && modifiers == GLFW_MOD_SHIFT) {
         if (cloud()) {
             PointsDrawable* vertices = cloud()->points_drawable("vertices");
             vertices->set_visible(!vertices->is_visible());
         }
-		return true;
-	}
+        return true;
+    }
 
+    // Shift + G: toggle the skeleton (graph) visibility.
     else if (key == GLFW_KEY_G && modifiers == GLFW_MOD_SHIFT) {
         if (!cloud())
             return false;
 
-		//shift the visibility of the graph drawable
         LinesDrawable* graph_drawable = cloud()->lines_drawable("graph");
         if (!graph_drawable) {
             create_skeleton_drawable(ST_SMOOTHED);
@@ -134,36 +135,36 @@ bool TreeViewer::key_press_event(int key, int modifiers)
         }
         if (graph_drawable)
             graph_drawable->set_visible(!graph_drawable->is_visible());
-		return true;
-	}
+        return true;
+    }
 
-	else if (key == GLFW_KEY_B && modifiers == GLFW_MOD_SHIFT)
-	{
+    // Shift + B: toggle the branch model visibility.
+    else if (key == GLFW_KEY_B && modifiers == GLFW_MOD_SHIFT) {
         if (!branches())
             return false;
         branches()->set_visible(!branches()->is_visible());
-		return true;
-	}
+        return true;
+    }
 
-	else if (key == GLFW_KEY_L && modifiers == GLFW_MOD_SHIFT)
-	{
+    // Shift + L: toggle the leaf model visibility.
+    else if (key == GLFW_KEY_L && modifiers == GLFW_MOD_SHIFT) {
         if (!leaves())
             return false;
         leaves()->set_visible(!leaves()->is_visible());
-		return true;
-	}
+        return true;
+    }
 
-	else
-		return Viewer::key_press_event(key, modifiers);
+    else
+        return Viewer::key_press_event(key, modifiers);
 }
 
 
 std::string TreeViewer::usage() const {
-    return 				
-		"-----------------------------------------------\n" + 
-		Viewer::usage() + std::string(
-				"-----------------------------------------------\n"
-				"AdTree shortcuts:                              \n"
+    return
+        "-----------------------------------------------\n" +
+        Viewer::usage() + std::string(
+                "-----------------------------------------------\n"
+                "AdTree shortcuts:                              \n"
                 "  Shift + P:       Show/Hide point cloud       \n"
                 "  Shift + G:       Show/Hide skeleton          \n"
                 "  Shift + B:       Show/Hide branches          \n"
@@ -256,7 +257,7 @@ void TreeViewer::export_skeleton() const {
     }
 #else // save the smoothed skeleton into a PLY file (where each vertex has a radius)
     const ::Graph& skeleton = skeleton_->get_smoothed_skeleton();
-        if (boost::num_edges(skeleton) == 0) {
+    if (boost::num_edges(skeleton) == 0) {
         std::cerr << "skeleton has 0 edges" << std::endl;
         return;
     }
@@ -286,9 +287,6 @@ void TreeViewer::export_skeleton() const {
 
     auto egs = boost::edges(skeleton);
     for (SGraphEdgeIterator iter = egs.first; iter != egs.second; ++iter) {
-        SGraphEdgeDescriptor ed = *iter;    // the edge descriptor
-        SGraphEdgeProp ep = skeleton[ed];   // the edge property
-
         SGraphVertexDescriptor s = boost::source(*iter, skeleton);
         SGraphVertexDescriptor t = boost::target(*iter, skeleton);
         g.add_edge(vvmap[s], vvmap[t]);
@@ -344,7 +342,7 @@ void TreeViewer::draw() {
         const vec4& wLightPos = inverse(MV) * setting::light_position;
 
         if (cloud()->is_visible()) {
-            ShaderProgram* program = program = ShaderManager::get_program("points_color");
+            ShaderProgram* program = ShaderManager::get_program("points_color");
             if (!program) {
                 std::vector<ShaderProgram::Attribute> attributes;
                 attributes.push_back(ShaderProgram::Attribute(ShaderProgram::POSITION, "vtx_position"));
@@ -412,7 +410,7 @@ bool TreeViewer::create_skeleton_drawable(SkeletonType type)
     if (!cloud())
         return false;
 
-	//get the skeleton graph to be rendered
+    // Select the skeleton graph to be rendered.
     const ::Graph* skeleton = nullptr;
     switch (type) {
     case ST_DELAUNAY:
@@ -428,47 +426,43 @@ bool TreeViewer::create_skeleton_drawable(SkeletonType type)
         skeleton = &(skeleton_->get_smoothed_skeleton());
         break;
     }
-    if (!skeleton)
-	{
+    if (!skeleton) {
         std::cout << "skeleton does not exist" << std::endl;
-		return false;
-	}
+        return false;
+    }
 
-	//create the vertices vector for rendering
-	std::vector<vec3> graph_points;
+    // Collect the two endpoints of every edge as line segments.
+    std::vector<vec3> graph_points;
     std::pair<SGraphEdgeIterator, SGraphEdgeIterator> ep = edges(*skeleton);
-	SGraphVertexDescriptor dVertex1, dVertex2;
-	vec3 pVertex1, pVertex2;
-	for (SGraphEdgeIterator eIter = ep.first; eIter != ep.second; ++eIter)
-	{
-        dVertex1 = source(*eIter, *skeleton);
-        dVertex2 = target(*eIter, *skeleton);
-        pVertex1 = (*skeleton)[dVertex1].cVert;
-        pVertex2 = (*skeleton)[dVertex2].cVert;
+    for (SGraphEdgeIterator eIter = ep.first; eIter != ep.second; ++eIter) {
+        const SGraphVertexDescriptor dVertex1 = source(*eIter, *skeleton);
+        const SGraphVertexDescriptor dVertex2 = target(*eIter, *skeleton);
+        const vec3 pVertex1 = (*skeleton)[dVertex1].cVert;
+        const vec3 pVertex2 = (*skeleton)[dVertex2].cVert;
         assert(!has_nan(pVertex1));
         assert(!has_nan(pVertex2));
-		graph_points.push_back(pVertex1);
-		graph_points.push_back(pVertex2);
-	}
+        graph_points.push_back(pVertex1);
+        graph_points.push_back(pVertex2);
+    }
 
-	//initialize the line drawable object;
+    // Initialize the line drawable object.
     LinesDrawable* graph_drawable = cloud()->lines_drawable("graph");
-	if (!graph_drawable) {
-	    graph_drawable = cloud()->add_lines_drawable("graph");
-	    graph_drawable->set_visible(false); // not visible by default
-	}
-	graph_drawable->update_vertex_buffer(graph_points);
-	graph_drawable->set_per_vertex_color(false);
-	graph_drawable->set_default_color(vec3(0.0f, 0.0f, 0.0f));
+    if (!graph_drawable) {
+        graph_drawable = cloud()->add_lines_drawable("graph");
+        graph_drawable->set_visible(false); // not visible by default
+    }
+    graph_drawable->update_vertex_buffer(graph_points);
+    graph_drawable->set_per_vertex_color(false);
+    graph_drawable->set_default_color(vec3(0.0f, 0.0f, 0.0f));
 
-	return true;
+    return true;
 }
 
 
 bool TreeViewer::reconstruct_skeleton() {
 #ifndef NDEBUG
         message_box("Performance hint!",
-                    "You are runing a debug version of AdTree, which can be slow.\n"
+                    "You are running a debug version of AdTree, which can be slow.\n"
                     "Please consider building and running AdTree in release mode.",
                     Type::warning,
                     Choice::ok
@@ -482,8 +476,8 @@ bool TreeViewer::reconstruct_skeleton() {
 
     {   // offer users the option to remove duplicated points
         int answer = message_box("Robustness hint!",
-                                 "The point cloud may has duplicated points. Remove duplication "
-                                 "can improve robustness. Would like to do so?",
+                                 "The point cloud may have duplicated points. Removing duplication "
+                                 "can improve robustness. Would you like to do so?",
                                  Type::warning,
                                  Choice::yes_no
         );

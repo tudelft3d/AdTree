@@ -27,6 +27,8 @@
 */
 
 
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 
 #include <easy3d/core/graph.h>
@@ -44,51 +46,49 @@
 
 using namespace easy3d;
 
-// save the smoothed skeleton into a PLY file (where each vertex has a radius)
+// Save the smoothed skeleton into a PLY file (where each vertex has a radius).
 void save_skeleton(Skeleton* skeleton, PointCloud* cloud, const std::string& file_name) {
-	const ::Graph& sgraph = skeleton->get_smoothed_skeleton();
-	if (boost::num_edges(sgraph) == 0) {
-		std::cerr << "failed to save skeleton (no edge exists)" << std::endl;
-		return;
-	}
+    const ::Graph& sgraph = skeleton->get_smoothed_skeleton();
+    if (boost::num_edges(sgraph) == 0) {
+        std::cerr << "failed to save skeleton (no edge exists)" << std::endl;
+        return;
+    }
 
-	// convert the boost graph to Graph (avoid modifying easy3d's GraphIO, or writing IO for boost graph)
+    // Convert the boost graph to an easy3d Graph (avoids modifying easy3d's
+    // GraphIO or writing IO code for the boost graph).
+    std::unordered_map<SGraphVertexDescriptor, easy3d::Graph::Vertex> vvmap;
+    easy3d::Graph g;
 
-	std::unordered_map<SGraphVertexDescriptor, easy3d::Graph::Vertex>  vvmap;
-	easy3d::Graph g;
+    auto vertexRadius = g.add_vertex_property<float>("v:radius");
+    auto vts = boost::vertices(sgraph);
+    for (SGraphVertexIterator iter = vts.first; iter != vts.second; ++iter) {
+        SGraphVertexDescriptor vd = *iter;
+        if (boost::degree(vd, sgraph) != 0) { // ignore isolated vertices
+            const vec3& vp = sgraph[vd].cVert;
+            auto v = g.add_vertex(vp);
+            vertexRadius[v] = sgraph[vd].radius;
+            vvmap[vd] = v;
+        }
+    }
 
-	auto vertexRadius = g.add_vertex_property<float>("v:radius");
-	auto vts = boost::vertices(sgraph);
-	for (SGraphVertexIterator iter = vts.first; iter != vts.second; ++iter) {
-		SGraphVertexDescriptor vd = *iter;
-		if (boost::degree(vd, sgraph) != 0) { // ignore isolated vertices
-			const vec3& vp = sgraph[vd].cVert;
-			auto v = g.add_vertex(vp);
-			vertexRadius[v] = sgraph[vd].radius;
-			vvmap[vd] = v;
-		}
-	}
+    auto egs = boost::edges(sgraph);
+    for (SGraphEdgeIterator iter = egs.first; iter != egs.second; ++iter) {
+        SGraphVertexDescriptor s = boost::source(*iter, sgraph);
+        SGraphVertexDescriptor t = boost::target(*iter, sgraph);
+        g.add_edge(vvmap[s], vvmap[t]);
+    }
 
-	auto egs = boost::edges(sgraph);
-	for (SGraphEdgeIterator iter = egs.first; iter != egs.second; ++iter) {
-		SGraphEdgeDescriptor ed = *iter;    // the edge descriptor
-		SGraphEdgeProp ep = sgraph[ed];   // the edge property
+    // Preserve the translation that was applied when loading the point cloud.
+    auto offset = cloud->get_model_property<dvec3>("translation");
+    if (offset) {
+        auto prop = g.model_property<dvec3>("translation");
+        prop[0] = offset[0];
+    }
 
-		SGraphVertexDescriptor s = boost::source(*iter, sgraph);
-		SGraphVertexDescriptor t = boost::target(*iter, sgraph);
-		g.add_edge(vvmap[s], vvmap[t]);
-	}
-
-	auto offset = cloud->get_model_property<dvec3>("translation");
-	if (offset) {
-		auto prop = g.model_property<dvec3>("translation");
-		prop[0] = offset[0];
-	}
-
-	if (GraphIO::save(file_name, &g))
+    if (GraphIO::save(file_name, &g))
         std::cout << "model of skeletons saved to: " << file_name << std::endl;
     else
-		std::cerr << "failed to save the model of skeletons into file" << std::endl;
+        std::cerr << "failed to save the model of skeletons into file" << std::endl;
 }
 
 
@@ -204,14 +204,7 @@ int batch_reconstruct(std::vector<std::string>& point_cloud_files, const std::st
 }
 
 
-int main(int argc, char *argv[]) {
-#if 0
-    argc = 4;
-    argv[1] = "/Users/lnan/Documents/Projects/AdTree/data";
-    argv[2] = "/Users/lnan/Documents/Projects/AdTree/data-results";
-    argv[3] = "-s";
-#endif
-
+int main(int argc, char* argv[]) {
     if (argc == 1) {
         TreeViewer viewer;
         viewer.run();
@@ -264,12 +257,12 @@ int main(int argc, char *argv[]) {
     std::cerr << "         Command: ./AdTree  <xyz_file_path>  <output_directory>  [-s|-skeleton]" << std::endl;
     std::cerr << "     - <xyz_file_path>: a mandatory argument specifying the path to the input point cloud file" << std::endl;
     std::cerr << "     - <output_directory>: a mandatory argument specifying where to save the results" << std::endl;
-    std::cerr << "     - [-s] or [-skeleton]: also export the skeletons (omit this argument it if you don't need skeletons)" << std::endl << std::endl;
+    std::cerr << "     - [-s] or [-skeleton]: also export the skeletons (omit this argument if you don't need skeletons)" << std::endl << std::endl;
     std::cerr << "  3) Commandline batch processing mode (i.e., all *.xyz files in an input directory will be processed)." << std::endl;
     std::cerr << "         Command: ./AdTree <xyz_files_directory> <output_directory> [-s|-skeleton]" << std::endl;
     std::cerr << "     - <xyz_files_directory>: a mandatory argument specifying the directory containing the input point cloud files" << std::endl;
     std::cerr << "     - <output_directory>: a mandatory argument specifying where to save the results" << std::endl;
-    std::cerr << "     - [-s] or [-skeleton]: also export the skeletons (omit this argument it if you don't need skeletons)" << std::endl << std::endl;
+    std::cerr << "     - [-s] or [-skeleton]: also export the skeletons (omit this argument if you don't need skeletons)" << std::endl << std::endl;
 
     return EXIT_FAILURE;
 }
