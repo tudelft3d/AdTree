@@ -30,6 +30,8 @@
 
 #include <easy3d/viewer/model.h>
 
+#include <cassert>
+#include <ostream>
 #include <vector>
 
 #include <easy3d/core/types.h>
@@ -124,8 +126,8 @@ namespace easy3d {
 		/// \sa VertexConnectivity
 		struct EdgeConnectivity
 		{
-			Vertex  source_;    /// vertex the edge points to
-			Vertex  target_;    /// vertex the edge originates from
+			Vertex  source_;    /// vertex the edge originates from
+			Vertex  target_;    /// vertex the edge points to
 		};
 
 
@@ -383,6 +385,10 @@ namespace easy3d {
 	        EdgeAroundVertexCirculator& operator--()
 	        {
 	            assert(graph_);
+	            if (iterator_ == graph_->vconn_[vertex_].edges_.begin()) {	// to behave like a circulator
+	            	iterator_ = end_;
+	            	finished_ = true;
+	            }
 	            --iterator_;
 	            return *this;
 	        }
@@ -458,6 +464,10 @@ namespace easy3d {
 			VertexAroundVertexCirculator& operator--()
 			{
 				assert(graph_);
+				if (iterator_ == graph_->vconn_[vertex_].edges_.begin()) {	// to behave like a circulator
+					iterator_ = end_;
+					finished_ = true;
+				}
 				--iterator_;
 				return *this;
 			}
@@ -540,21 +550,21 @@ namespace easy3d {
 		/// \name Memory Management
 		//@{
 
-		/// returns number of (deleted and valid) vertices in the mesh
+		/// returns number of (deleted and valid) vertices in the graph
 		unsigned int vertices_size() const { return (unsigned int)vprops_.size(); }
-		/// returns number of (deleted and valid)edges in the mesh
+		/// returns number of (deleted and valid) edges in the graph
 		unsigned int edges_size() const { return (unsigned int)eprops_.size(); }
 
-		/// returns number of vertices in the mesh
+		/// returns number of vertices in the graph
 		unsigned int n_vertices() const { return vertices_size() - deleted_vertices_; }
-		/// returns number of edges in the mesh
+		/// returns number of edges in the graph
 		unsigned int n_edges() const { return edges_size() - deleted_edges_; }
 
-		/// returns true iff the mesh is empty, i.e., has no vertices
-		unsigned int empty() const { return n_vertices() == 0; }
+		/// returns true iff the graph is empty, i.e., has no vertices
+		bool empty() const { return n_vertices() == 0; }
 
 
-		/// clear mesh: remove all vertices, edges, faces
+		/// clear graph: remove all vertices and edges
 		void clear();
 
 		/// remove unused memory from vectors
@@ -912,6 +922,6 @@ namespace easy3d {
 
 } // namespace easy3d
 
-#endif // EASY3D_SURFACE_MESH_H
+#endif // EASY3D_GRAPH_H
 
 

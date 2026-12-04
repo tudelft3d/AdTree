@@ -9,7 +9,6 @@ endif ()
 
 set(${PROJECT_NAME}_SOURCES
         main.cpp
-        graph.h
         tree_viewer.h
         tree_viewer.cpp
         skeleton.h
