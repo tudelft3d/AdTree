@@ -1335,7 +1335,6 @@ namespace easy3d {
         program->set_uniform("MVP", MVP);
         program->set_uniform("wLightPos", wLightPos);
         program->set_uniform("wCamPos", wCamPos);
-        program->set_uniform("ssaoEnabled", false);
         program->set_uniform("per_vertex_color", true);
         axes_->draw(false);
         program->release();
@@ -1438,7 +1437,6 @@ namespace easy3d {
             program->set_uniform("MVP", MVP);
             program->set_uniform("wLightPos", wLightPos);
             program->set_uniform("wCamPos", wCamPos);
-            program->set_uniform("ssaoEnabled", false);
             for (std::size_t idx = 0; idx < models_.size(); ++idx) {
                 Model* m = models_[idx];
                 if (!m->is_visible())
@@ -1494,7 +1492,6 @@ namespace easy3d {
             program->set_uniform("MVP", MVP);
             program->set_uniform("wLightPos", wLightPos);
             program->set_uniform("wCamPos", wCamPos);
-            program->set_uniform("ssaoEnabled", false);
             for (auto m : models_) {
                 if (!m->is_visible())
                     continue;

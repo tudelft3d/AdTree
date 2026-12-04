@@ -355,7 +355,6 @@ void TreeViewer::draw() {
                 program->set_uniform("MVP", MVP);
                 program->set_uniform("wLightPos", wLightPos);
                 program->set_uniform("wCamPos", wCamPos);
-                program->set_uniform("ssaoEnabled", false);
                 for (auto m : models_) {
                     if (!m->is_visible())
                         continue;

@@ -7,11 +7,6 @@ uniform vec3	specular = vec3(0.4f, 0.4f, 0.4f);
 uniform float	shininess = 64.0f;
 uniform vec3	defaultColor = vec3(0.4f, 0.8f, 0.8f);
 
-// SSAO
-uniform sampler2D   ssaoTexture;
-uniform bool        ssaoEnabled = false;
-
-
 // two sides
 uniform bool        two_sides_lighting = true;
 
@@ -48,11 +43,5 @@ void main(void) {
             sf = pow(sf, shininess);
     }
 
-    if (ssaoEnabled) {
-        vec2 texCoord = gl_FragCoord.xy / textureSize(ssaoTexture, 0);
-        float coeff = texture(ssaoTexture, texCoord).r;
-        outputF = vec4(vec3(color * df + specular * sf + ambient) * coeff, 1.0);
-    }
-    else
-         outputF = vec4(color * df + specular * sf + ambient, 1.0);
+    outputF = vec4(color * df + specular * sf + ambient, 1.0);
 }
